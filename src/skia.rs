@@ -477,10 +477,27 @@ impl RenderContext for SkiaEnv {
             return;
         }
 
-        // Both pure-round and mixed-shape cases stroke a single outline
-        // path using the top-side's width and color. Per-side variation
-        // is only supported by the all-sharp fast path above (matches
-        // the pre-existing behavior of `draw_rrect`-based borders).
+        // **Sides that differ are drawn one by one, clipped to the
+        // outline.** The outline below is one stroke in the top side's
+        // width and colour, so a box with only a right edge used to stroke
+        // its whole outline at width 0, which Skia draws as a black
+        // hairline round every side. A side's line meets the corner's
+        // curve only as far as the clip lets it, so a lone edge on a
+        // rounded box stops where the rounding starts to cut it.
+        let uniform = [&border.right, &border.bottom, &border.left]
+            .iter()
+            .all(|side| side.width == border.top.width && side.color == border.top.color && side.style == border.top.style);
+        if !uniform {
+            let clip = self.build_corners_path(sx, sy, sw, sh, corners);
+            let canvas = self.surface.canvas();
+            canvas.save();
+            canvas.clip_path(&clip, skia_safe::ClipOp::Intersect, true);
+            self.draw_border_sides(border, sx, sy, sw, sh);
+            self.surface.canvas().restore();
+            return;
+        }
+
+        // Every side alike: one outline, round or mixed.
         let border_width = border.top.width;
         let border_color = border.top.color;
         self.paint.set_style(PaintStyle::Stroke);

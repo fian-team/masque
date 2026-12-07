@@ -59,3 +59,24 @@ fn a_dash_does_not_outlive_its_border() {
     );
     assert!(env.paint.path_effect().is_none());
 }
+
+/// **A lone side on a rounded box is that side and nothing else.** The
+/// rounded path stroked one outline in the top side's width, and a top of
+/// width 0 is a Skia hairline: a box with only a right edge drew a black
+/// line round all four sides.
+#[test]
+fn a_lone_side_on_a_rounded_box_draws_only_that_side() {
+    let surface = masque::skia_safe::surfaces::raster_n32_premul((120, 80)).expect("raster surface");
+    let mut env = SkiaEnv::new_with_dpi_scale(surface, 1.0);
+    env.surface.canvas().clear(masque::skia_safe::Color::WHITE);
+    let none = BorderSide { width: 0.0, color: Color::new(0, 0, 0, 255), style: BorderStyle::Solid };
+    let right = side(BorderStyle::Solid);
+    let border = Border::new(none.clone(), right, none.clone(), none);
+    env.draw_border(&border, 10.0, 10.0, 100.0, 60.0, &Corners::all_round(12.0));
+    let info = env.surface.image_info();
+    let mut px = vec![0u8; (info.width() * info.height() * 4) as usize];
+    assert!(env.surface.read_pixels(&info, &mut px, (info.width() * 4) as usize, (0, 0)));
+    let dark = |x: i32, y: i32| px[((y * info.width() + x) * 4) as usize] < 128;
+    assert!(dark(109, 40), "the right side was not drawn");
+    assert!(!dark(60, 10) && !dark(60, 69) && !dark(10, 40), "a side with no width was drawn");
+}
