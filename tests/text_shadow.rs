@@ -43,7 +43,7 @@ fn one_shadow_map_is_one_shadow() {
     );
     assert_eq!(
         got,
-        [Shadow { color: Color::new(0, 0, 0, 180), blur: 2.0, offset_x: 0.0, offset_y: 1.0 }]
+        [Shadow { color: Color::new(0, 0, 0, 180), blur: 2.0, offset_x: 0.0, offset_y: 1.0, spread: 0.0 }]
     );
 }
 
@@ -136,6 +136,7 @@ fn a_shadow_paints_at_its_offset() {
             blur: 0.0,
             offset_x: 0.0,
             offset_y: 80.0,
+            spread: 0.0,
         })
         .build();
     assert_eq!(red_under(&mut env, &plain), 0, "no shadow, nothing below");

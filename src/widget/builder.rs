@@ -2470,19 +2470,21 @@ pub(crate) fn parse_inner_glow_value(value: &Value) -> Option<InnerGlow> {
 }
 
 /// Parse a `shadow:` value into a [`Shadow`]. A map with `color` and any
-/// of `blur`, `offset_x`, `offset_y` — an all-zero geometry renders as a
-/// no-op (see `Shadow::is_active`).
+/// of `blur`, `offset_x`, `offset_y`, `spread` — an all-zero geometry
+/// renders as a no-op (see `Shadow::is_active`).
 pub(crate) fn parse_shadow_value(value: &Value) -> Option<Shadow> {
     if let Value::Map(map) = value {
         let color = map.get("color").and_then(parse_color_value)?;
         let blur = map.get("blur").and_then(value_to_f32).unwrap_or(0.0);
         let offset_x = map.get("offset_x").and_then(value_to_f32).unwrap_or(0.0);
         let offset_y = map.get("offset_y").and_then(value_to_f32).unwrap_or(0.0);
+        let spread = map.get("spread").and_then(value_to_f32).unwrap_or(0.0).max(0.0);
         Some(Shadow {
             color,
             blur,
             offset_x,
             offset_y,
+            spread,
         })
     } else {
         None

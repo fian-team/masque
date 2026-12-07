@@ -275,6 +275,8 @@ pub const TRANSFORM_KEYS: &[&str] = &[
     "translate_y",
 ];
 pub const SHADOW_KEYS: &[&str] = &["blur", "color", "offset_x", "offset_y"];
+/// A box's shadow takes `spread` too (`Shadow`); a text shadow does not.
+pub const BOX_SHADOW_KEYS: &[&str] = &["blur", "color", "offset_x", "offset_y", "spread"];
 pub const INNER_GLOW_KEYS: &[&str] = &["blur", "color", "offset_x", "offset_y", "spread"];
 pub const BACKDROP_FILTER_KEYS: &[&str] = &["blur"];
 pub const STAGGER_KEYS: &[&str] = &["exit_order", "exit_step", "step"];
@@ -748,7 +750,7 @@ impl<'a> Check<'a> {
                 self.descend_color(path, value);
             }
             "shadow" => {
-                self.map_keys(path, value, SHADOW_KEYS);
+                self.map_keys(path, value, BOX_SHADOW_KEYS);
                 self.descend_color(path, value);
             }
             "position" => self.position(span, path, value),

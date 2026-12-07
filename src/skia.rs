@@ -940,10 +940,13 @@ impl RenderContext for SkiaEnv {
         if !shadow.is_active() {
             return;
         }
-        let sx = self.scale_coord(x + shadow.offset_x);
-        let sy = self.scale_coord(y + shadow.offset_y);
-        let sw = self.scale_dim(w);
-        let sh = self.scale_dim(h);
+        // The spread grows the silhouette on every side, corners with it.
+        let spread = shadow.spread.max(0.0);
+        let corners = &corners.grown(spread);
+        let sx = self.scale_coord(x + shadow.offset_x - spread);
+        let sy = self.scale_coord(y + shadow.offset_y - spread);
+        let sw = self.scale_dim(w + spread * 2.0);
+        let sh = self.scale_dim(h + spread * 2.0);
         let s_blur = self.scale_dim(shadow.blur);
 
         // The panel silhouette, offset to the cast position. Filled with

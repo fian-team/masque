@@ -1194,6 +1194,23 @@ pub struct Corners {
 }
 
 impl Corners {
+    /// The corners of a box grown by `by` on every side: a round corner's
+    /// radius grows with it and a chamfer's cut too, and a sharp corner
+    /// stays sharp — CSS `box-shadow`'s spread.
+    pub fn grown(&self, by: f32) -> Self {
+        let grow = |c: CornerShape| match c {
+            CornerShape::Sharp => CornerShape::Sharp,
+            CornerShape::Round(r) => CornerShape::round(r + by),
+            CornerShape::Chamfer(n) => CornerShape::chamfer(n + by),
+        };
+        Self {
+            top_left: grow(self.top_left),
+            top_right: grow(self.top_right),
+            bottom_left: grow(self.bottom_left),
+            bottom_right: grow(self.bottom_right),
+        }
+    }
+
     pub fn identity() -> Self {
         Self {
             top_left: CornerShape::Sharp,
@@ -1297,19 +1314,27 @@ impl InnerGlow {
 }
 
 /// An outer drop shadow cast by a panel's border box — CSS `box-shadow`
-/// (non-inset). The silhouette follows the panel's corner shape, offset
-/// by `(offset_x, offset_y)` and softened by a Gaussian `blur` sigma.
+/// (non-inset). The silhouette follows the panel's corner shape, grown by
+/// `spread` on every side (a round corner's radius with it, as CSS does),
+/// offset by `(offset_x, offset_y)` and softened by a Gaussian `blur`
+/// sigma. A spread with no blur and no offset is a solid ring round the
+/// box: CSS's `0 0 0 3px`, the focus ring.
+///
+/// Text shadows share the type and ignore `spread`; the vocabulary refuses
+/// the key on a text style.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Shadow {
     pub color: Color,
     pub blur: f32,
     pub offset_x: f32,
     pub offset_y: f32,
+    pub spread: f32,
 }
 
 impl Shadow {
     pub fn is_active(&self) -> bool {
-        self.color.a > 0 && (self.blur > 0.0 || self.offset_x != 0.0 || self.offset_y != 0.0)
+        self.color.a > 0
+            && (self.blur > 0.0 || self.offset_x != 0.0 || self.offset_y != 0.0 || self.spread > 0.0)
     }
 }
 
