@@ -243,6 +243,11 @@ pub struct Crossing {
     /// mounting document would hold the guarantee exactly where nobody
     /// keeps their helpers.
     pub reads: Vec<String>,
+    /// The `events {}` declarations of every imported file, by name, the
+    /// first one the walk met winning. Unnarrowed, like the selections:
+    /// a module that selects declares its own raises, and they travel
+    /// with it to whichever document mounts it.
+    pub events: BTreeMap<String, crate::runtime::schema::EventSig>,
 }
 
 /// Walk `module`'s imports, transitively, and collect what crosses.
@@ -312,6 +317,11 @@ fn walk_into(
                     }
                     if let Ok(schema) = crate::runtime::schema::record_schema_of(record) {
                         found.records.insert(record.name.clone(), schema);
+                    }
+                }
+                Statement::EventsDeclaration(decl) => {
+                    for (name, sig) in crate::runtime::schema::events_of(decl) {
+                        found.events.entry(name).or_insert(sig);
                     }
                 }
                 Statement::SelectDeclaration(select) => {
@@ -403,6 +413,29 @@ mod tests {
 
         assert_eq!(found.files.len(), 2, "{:?}", found.files);
         assert!(found.values.contains("a") && found.values.contains("b"));
+    }
+
+    /// A self-contained module's raises reach the document that mounts
+    /// it as `imported_events`, without making that document strict.
+    #[test]
+    fn an_imported_modules_events_travel_with_it_and_confer_no_strictness() {
+        let dir = scratch("events");
+        std::fs::write(
+            dir.join("form.masque"),
+            "select form { name };\nevents { submit(string), back() };\n\
+             let form_screen = fn () { Flex { style: {} } };\n",
+        )
+        .expect("write");
+        let module = parse("import \"./form.masque\";\nlet main = fn () { form_screen() };");
+        let found = walk(&module, &ImportSpace::rooted_at(&dir), None);
+        assert_eq!(found.events.len(), 2, "{:?}", found.events);
+
+        let schema = crate::runtime::schema::ModuleSchema::from_module_within(&module, &found)
+            .expect("schema");
+        assert!(schema.events.is_empty(), "the mounting document declared none");
+        assert!(!schema.is_strict());
+        let all: Vec<&String> = schema.all_events().map(|(name, _)| name).collect();
+        assert_eq!(all, ["back", "submit"]);
     }
 
     #[test]

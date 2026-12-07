@@ -111,6 +111,17 @@ pub struct ModuleSchema {
     /// [`selections`](Self::selections) — what it is checked *against*
     /// lives on the other side of the seam.
     pub reads: Vec<String>,
+    /// The `events {}` declarations its imports brought in, by name —
+    /// the raises a self-contained module (one that selects and declares
+    /// its own events) makes from inside the mounting document.
+    ///
+    /// Kept apart from [`events`](Self::events) because `events` decides
+    /// strictness ([`is_strict`](Self::is_strict)), and strictness is a
+    /// property of what a file says about itself. A name the file declares
+    /// itself wins over an imported one. [`all_events`](Self::all_events)
+    /// is the union, for a consumer asking what the mounted document can
+    /// raise.
+    pub imported_events: BTreeMap<String, EventSig>,
 }
 
 /// One resolved `select` block.
@@ -263,6 +274,16 @@ impl ModuleSchema {
         self.screens.keys().map(|s| s.as_str()).collect()
     }
 
+    /// Every raise the mounted document can make: its own `events {}` and
+    /// its imports', its own declaration winning a name both state.
+    pub fn all_events(&self) -> impl Iterator<Item = (&String, &EventSig)> {
+        self.events.iter().chain(
+            self.imported_events
+                .iter()
+                .filter(|(name, _)| !self.events.contains_key(*name)),
+        )
+    }
+
     /// The event names this module declares it raises, sorted.
     pub fn event_names(&self) -> Vec<&str> {
         self.events.keys().map(|s| s.as_str()).collect()
@@ -388,6 +409,11 @@ impl ModuleSchema {
         schema.reads.extend(crossing.reads.iter().cloned());
         schema.reads.sort();
         schema.reads.dedup();
+        for (name, sig) in &crossing.events {
+            if !schema.events.contains_key(name) {
+                schema.imported_events.insert(name.clone(), sig.clone());
+            }
+        }
         check_one_binding_per_name(&schema)?;
         Ok(schema)
     }
@@ -470,6 +496,7 @@ impl ModuleSchema {
             screens,
             selections,
             reads: crate::runtime::reads::of(module),
+            imported_events: BTreeMap::new(),
         };
 
         // -----------------------------------------------------------------
@@ -615,6 +642,20 @@ fn collect_fields(
         );
     }
     Ok(out)
+}
+
+/// One `events {}` block as signatures, for the import walk. A duplicate
+/// inside the block is the declaring file's error and is reported when
+/// that file is compiled, so it is dropped here rather than raised twice.
+pub(crate) fn events_of(decl: &EventsDecl) -> BTreeMap<String, EventSig> {
+    let mut out = BTreeMap::new();
+    for ev in &decl.events {
+        out.entry(ev.name.clone()).or_insert(EventSig {
+            args: ev.args.clone(),
+            decl_span: ev.span,
+        });
+    }
+    out
 }
 
 fn build_events(
