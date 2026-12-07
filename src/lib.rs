@@ -64,6 +64,9 @@ pub struct Masque {
     /// Base directory for `Image { path }` lookups, kept so hot reloads
     /// re-point the fresh UI's image cache at it (like fonts).
     image_root: Option<PathBuf>,
+    /// Host-registered images by key, kept so a hot reload hands them to
+    /// the fresh UI's cache (like fonts and the image root).
+    registered_images: HashMap<String, skia_safe::Image>,
 }
 
 /// What one [`Masque::frame`] call did.
@@ -135,6 +138,7 @@ impl Masque {
             default_font: None,
             default_font_features: Vec::new(),
             image_root: None,
+            registered_images: HashMap::new(),
         };
         instance.apply_config_fonts(&config);
         Ok(instance)
@@ -161,6 +165,7 @@ impl Masque {
             default_font: None,
             default_font_features: Vec::new(),
             image_root: None,
+            registered_images: HashMap::new(),
         };
         instance.apply_config_fonts(&config);
         Ok(instance)
@@ -367,6 +372,9 @@ impl Masque {
         if let Some(ref root) = self.image_root {
             new_ui.image_cache.set_root(root.clone());
         }
+        for (key, image) in &self.registered_images {
+            new_ui.image_cache.insert_registered(key.clone(), image.clone());
+        }
         self.runtime = new_runtime;
         self.ui = new_ui;
         self.rewatch(path);
@@ -439,6 +447,9 @@ impl Masque {
         new_ui.set_default_font_features(self.default_font_features.clone());
         if let Some(ref root) = self.image_root {
             new_ui.image_cache.set_root(root.clone());
+        }
+        for (key, image) in &self.registered_images {
+            new_ui.image_cache.insert_registered(key.clone(), image.clone());
         }
         self.runtime = new_runtime;
         self.ui = new_ui;
@@ -673,6 +684,46 @@ impl Masque {
         let root = root.into();
         self.ui.image_cache.set_root(root.clone());
         self.image_root = Some(root);
+    }
+
+    /// Register `width`×`height` pixels of straight 8-bit RGBA (row-major,
+    /// no padding) under `key`, for `Image { path: key }` to draw.
+    ///
+    /// For pixels that are not a file: a platform avatar, an offscreen
+    /// render. A registered key outranks a file at the same path, a second
+    /// registration under one key replaces the first, and the image
+    /// survives hot reloads and [`set_image_root`](Self::set_image_root).
+    /// The next frame repaints, so an `Image` already naming the key —
+    /// drawing nothing while it was unknown — shows it without the
+    /// document rerendering.
+    pub fn register_image(
+        &mut self,
+        key: impl Into<String>,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), widget::image::RegisterImageError> {
+        let key = key.into();
+        let image = widget::image::registered_raster(width, height, rgba)?;
+        self.ui.image_cache.insert_registered(key.clone(), image.clone());
+        self.registered_images.insert(key, image);
+        self.ui.mark_needs_repaint();
+        Ok(())
+    }
+
+    /// Drop the image registered under `key`. Whether one was.
+    pub fn unregister_image(&mut self, key: &str) -> bool {
+        self.ui.image_cache.unregister(key);
+        let had = self.registered_images.remove(key).is_some();
+        if had {
+            self.ui.mark_needs_repaint();
+        }
+        had
+    }
+
+    /// Whether an image is registered under `key`.
+    pub fn has_registered_image(&self, key: &str) -> bool {
+        self.registered_images.contains_key(key)
     }
 
     /// Register a named font family from one or more TTF/OTF files.
