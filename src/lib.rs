@@ -60,6 +60,7 @@ pub struct Masque {
     /// Default font family applied to all text widgets that don't set
     /// their own `font` style property.
     default_font: Option<String>,
+    default_font_features: Vec<widget::style::FontFeature>,
     /// Base directory for `Image { path }` lookups, kept so hot reloads
     /// re-point the fresh UI's image cache at it (like fonts).
     image_root: Option<PathBuf>,
@@ -132,6 +133,7 @@ impl Masque {
             font_collection: None,
             registered_typefaces: Vec::new(),
             default_font: None,
+            default_font_features: Vec::new(),
             image_root: None,
         };
         instance.apply_config_fonts(&config);
@@ -157,6 +159,7 @@ impl Masque {
             font_collection: None,
             registered_typefaces: Vec::new(),
             default_font: None,
+            default_font_features: Vec::new(),
             image_root: None,
         };
         instance.apply_config_fonts(&config);
@@ -171,6 +174,9 @@ impl Masque {
         }
         if let Some(ref name) = config.default_font {
             self.set_default_font(name);
+        }
+        if !config.default_font_features.is_empty() {
+            self.set_default_font_features(config.default_font_features.clone());
         }
     }
 
@@ -357,6 +363,7 @@ impl Masque {
         if let Some(ref name) = self.default_font {
             new_ui.set_default_font(name.clone());
         }
+        new_ui.set_default_font_features(self.default_font_features.clone());
         if let Some(ref root) = self.image_root {
             new_ui.image_cache.set_root(root.clone());
         }
@@ -429,6 +436,7 @@ impl Masque {
         if let Some(ref name) = self.default_font {
             new_ui.set_default_font(name.clone());
         }
+        new_ui.set_default_font_features(self.default_font_features.clone());
         if let Some(ref root) = self.image_root {
             new_ui.image_cache.set_root(root.clone());
         }
@@ -648,6 +656,14 @@ impl Masque {
     pub fn set_default_font(&mut self, name: &str) {
         self.default_font = Some(name.to_string());
         self.ui.set_default_font(name.to_string());
+    }
+
+    /// Set the OpenType features every text is shaped with unless its
+    /// style's `font_features` names the tag. Survives hot reloads, like
+    /// the default font.
+    pub fn set_default_font_features(&mut self, features: Vec<widget::style::FontFeature>) {
+        self.default_font_features = features.clone();
+        self.ui.set_default_font_features(features);
     }
 
     /// Resolve `Image { path }` lookups against `root` instead of the

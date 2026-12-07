@@ -569,6 +569,7 @@ mod tests {
         LayoutContext {
             font_collection: None,
             default_font: None,
+            default_font_features: &[],
             measure_grow_width_as_shrink: false,
             measure_grow_height_as_shrink: false,
             pass: 0,

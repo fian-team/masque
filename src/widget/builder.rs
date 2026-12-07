@@ -453,6 +453,9 @@ fn apply_flex_style_from_map(style: &mut FlexStyle, map: &HashMap<String, Value>
                     style.background_color = Some(color);
                 }
             }
+            "background_gradient" => {
+                style.background_gradient = parse_gradient_value(value);
+            }
             "border" => {
                 if let Some(border) = parse_border_value(value) {
                     style.border = border;
@@ -473,10 +476,18 @@ fn apply_flex_style_from_map(style: &mut FlexStyle, map: &HashMap<String, Value>
                     style.inner_glow = Some(g);
                 }
             }
+            // One shadow map, or a list of layers, first on top — CSS's
+            // `box-shadow: a, b, c`.
             "shadow" => {
-                if let Some(s) = parse_shadow_value(value) {
-                    style.shadow = Some(s);
-                }
+                style.shadows = match value {
+                    Value::Array(items) => {
+                        items.iter().filter_map(parse_shadow_value).collect()
+                    }
+                    _ => parse_shadow_value(value).into_iter().collect(),
+                };
+            }
+            "tilt" => {
+                style.tilt = parse_tilt_value(value);
             }
             "background_image" => {
                 if let Value::String(path) = value {
@@ -596,7 +607,8 @@ fn parse_stagger_value(value: &Value) -> Option<StaggerConfig> {
 /// Accepted shapes:
 /// - number — uniform translate_x/translate_y? No — we treat a bare
 ///   number as meaningless for transforms and ignore it.
-/// - `{ translate_x, translate_y, scale, scale_x, scale_y, rotate }` —
+/// - `{ translate_x, translate_y, scale, scale_x, scale_y, rotate,
+///   rotate_x, rotate_y, perspective }` —
 ///   missing fields default to identity values. `scale` sets both axes.
 ///   A translation is a number of logical pixels, or a string
 ///   percentage of the widget's own size on that axis (`"-100%"`).
@@ -626,6 +638,15 @@ fn parse_transform_value(value: &Value) -> Option<Transform> {
             }
             if let Some(v) = map.get("rotate").and_then(value_to_f32) {
                 t.rotate = v;
+            }
+            if let Some(v) = map.get("rotate_x").and_then(value_to_f32) {
+                t.rotate_x = v;
+            }
+            if let Some(v) = map.get("rotate_y").and_then(value_to_f32) {
+                t.rotate_y = v;
+            }
+            if let Some(v) = map.get("perspective").and_then(value_to_f32) {
+                t.perspective = v.max(0.0);
             }
             Some(t)
         }
@@ -669,16 +690,120 @@ fn parse_translation(value: &Value) -> Option<Translation> {
 /// Parse a `backdrop_filter:` value.
 ///
 /// Accepted shapes:
-/// - `{ blur: N }` — Gaussian blur with sigma `N` (unscaled px).
+/// - `{ blur: N, saturate: F }` — Gaussian blur with sigma `N` (unscaled
+///   px), then a saturation factor `F` (`1` unchanged, the default).
 /// - any other shape — ignored.
 fn parse_backdrop_filter_value(value: &Value) -> Option<BackdropFilter> {
     match value {
         Value::Map(map) => {
             let blur = map.get("blur").and_then(value_to_f32).unwrap_or(0.0);
-            Some(BackdropFilter { blur })
+            let saturate = map
+                .get("saturate")
+                .and_then(value_to_f32)
+                .unwrap_or(1.0)
+                .max(0.0);
+            Some(BackdropFilter { blur, saturate })
         }
         _ => None,
     }
+}
+
+/// Parse a `cycle:` map: `{ period, to: { opacity?, transform? } }`.
+/// `to` is read for the two paint-only properties and nothing else; a
+/// cycle whose peak is no different from rest, or whose period is not
+/// positive, is no cycle.
+fn parse_cycle_value(map: &HashMap<String, Value>) -> Option<Cycle> {
+    let period = map.get("period").and_then(value_to_f32).filter(|p| *p > 0.0)?;
+    let Some(Value::Map(to)) = map.get("to") else {
+        return None;
+    };
+    let opacity = to.get("opacity").and_then(value_to_f32);
+    let transform = to.get("transform").and_then(parse_transform_value);
+    if opacity.is_none() && transform.is_none() {
+        return None;
+    }
+    Some(Cycle {
+        period,
+        opacity,
+        transform,
+    })
+}
+
+/// Parse a `tilt:` value: `{ angle, perspective? }`, degrees at the box's
+/// edge and the viewing distance in logical pixels
+/// ([`Tilt::DEFAULT_PERSPECTIVE`] when left out). A zero angle is no tilt.
+fn parse_tilt_value(value: &Value) -> Option<Tilt> {
+    let Value::Map(map) = value else {
+        return None;
+    };
+    let angle = map.get("angle").and_then(value_to_f32)?;
+    if angle == 0.0 {
+        return None;
+    }
+    let perspective = map
+        .get("perspective")
+        .and_then(value_to_f32)
+        .filter(|p| *p > 0.0)
+        .unwrap_or(Tilt::DEFAULT_PERSPECTIVE);
+    Some(Tilt { angle, perspective })
+}
+
+/// Parse a gradient (see [`Gradient`]):
+///
+/// ```text
+/// { kind: "linear", angle: 135, stops: [...] }
+/// { kind: "radial", center: { x: 0.5, y: 0.5 }, stops: [...] }
+/// { kind: "conic", angle: 290, center: { x, y }, spin: 11, stops: [...] }
+/// ```
+///
+/// A stop is `{ at: 0..1, color }`. A gradient with fewer than two stops
+/// draws nothing, so it parses to `None`, as does an unknown `kind`.
+pub(crate) fn parse_gradient_value(value: &Value) -> Option<Gradient> {
+    let Value::Map(map) = value else {
+        return None;
+    };
+    let kind_name = match map.get("kind") {
+        Some(Value::String(k)) => k.as_str(),
+        _ => return None,
+    };
+    let (center_x, center_y) = match map.get("center") {
+        Some(Value::Map(c)) => (
+            c.get("x").and_then(value_to_f32).unwrap_or(0.5),
+            c.get("y").and_then(value_to_f32).unwrap_or(0.5),
+        ),
+        _ => (0.5, 0.5),
+    };
+    let kind = match kind_name {
+        "linear" => GradientKind::Linear {
+            angle: map.get("angle").and_then(value_to_f32).unwrap_or(180.0),
+        },
+        "radial" => GradientKind::Radial { center_x, center_y },
+        // `angle` is where a conic gradient starts (CSS's `from`, which is
+        // a reserved word here).
+        "conic" => GradientKind::Conic {
+            from: map.get("angle").and_then(value_to_f32).unwrap_or(0.0),
+            center_x,
+            center_y,
+            spin: map.get("spin").and_then(value_to_f32).unwrap_or(0.0),
+        },
+        _ => return None,
+    };
+    let stops: Vec<GradientStop> = match map.get("stops") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                let Value::Map(stop) = item else {
+                    return None;
+                };
+                Some(GradientStop {
+                    at: stop.get("at").and_then(value_to_f32)?.clamp(0.0, 1.0),
+                    color: stop.get("color").and_then(parse_color_value)?,
+                })
+            })
+            .collect(),
+        _ => return None,
+    };
+    (stops.len() >= 2).then_some(Gradient { kind, stops })
 }
 
 /// Parse a `transition:` declaration.
@@ -704,6 +829,11 @@ fn parse_transition_value(value: &Value) -> Option<TransitionSet> {
                 opacity: Some(cfg),
                 transform: Some(cfg),
                 inner_glow: Some(cfg),
+                shadow: Some(cfg),
+                // A tilt is never left to snap, so the default spring of a
+                // blanket `"spring"` would only make it stiffer than the
+                // one it already has; leave it on its own.
+                tilt: None,
             })
         }
         Value::Map(map) => {
@@ -724,6 +854,8 @@ fn parse_transition_value(value: &Value) -> Option<TransitionSet> {
                     "opacity" => set.opacity = Some(cfg),
                     "transform" => set.transform = Some(cfg),
                     "inner_glow" => set.inner_glow = Some(cfg),
+                    "shadow" => set.shadow = Some(cfg),
+                    "tilt" => set.tilt = Some(cfg),
                     _ => {}
                 }
             }
@@ -785,6 +917,7 @@ fn apply_text_style_from_map(style: &mut TextStyle, map: &HashMap<String, Value>
                     match v.to_lowercase().as_str() {
                         "normal" => style.weight = FontWeight::Normal,
                         "bold" => style.weight = FontWeight::Bold,
+                        "medium" => style.weight = FontWeight::Medium,
                         "semi_bold" => style.weight = FontWeight::SemiBold,
                         "light" => style.weight = FontWeight::Light,
                         _ => {}
@@ -833,6 +966,31 @@ fn apply_text_style_from_map(style: &mut TextStyle, map: &HashMap<String, Value>
             "letter_spacing" => {
                 if let Some(ls) = value_to_f32(value) {
                     style.letter_spacing = ls;
+                }
+            }
+            // `font_features: { lnum: 1, ss01: true }`: OpenType features
+            // by tag, over the runtime's defaults. A value is a number or
+            // a bool; a tag that is not four characters cannot name a
+            // feature and is dropped.
+            "font_features" => {
+                if let Value::Map(map) = value {
+                    let mut features: Vec<crate::widget::style::FontFeature> = map
+                        .iter()
+                        .filter(|(tag, _)| tag.len() == 4 && tag.is_ascii())
+                        .filter_map(|(tag, v)| {
+                            let n = match v {
+                                Value::Boolean(b) => *b as i32,
+                                Value::Integer(i) => *i as i32,
+                                Value::Float(f) => *f as i32,
+                                _ => return None,
+                            };
+                            Some((tag.clone(), n))
+                        })
+                        .collect();
+                    // A map has no order; a sorted list keeps the shaped
+                    // run the same from one build to the next.
+                    features.sort();
+                    style.font_features = features;
                 }
             }
             // `transition: { color: <spring> }`, or `"spring"` for the
@@ -1115,6 +1273,11 @@ fn create_flex_widget(
         let mut exit_style = flex_widget.declared_style.clone();
         apply_flex_style_from_map(&mut exit_style, exit_map);
         flex_widget.exit_style = Some(exit_style);
+    }
+
+    // `cycle:` — breathe toward a peak and back, forever.
+    if let Some(cycle_map) = optional_map_property(descriptor, "cycle") {
+        flex_widget.cycle = parse_cycle_value(cycle_map);
     }
 
     // Optional stable identity. Accepts strings, or numbers stringified,
@@ -2325,13 +2488,17 @@ pub(crate) fn parse_border_value(value: &Value) -> Option<Border> {
             Some(Border::new(side.clone(), side.clone(), side.clone(), side))
         }
         Value::Map(map) => {
+            // A gradient paints every side, however the sides are given.
+            let gradient = map.get("gradient").and_then(parse_gradient_value);
             // If it looks like a side definition (has width/color/style), treat as uniform
             let looks_like_uniform =
                 map.contains_key("width") || map.contains_key("color") || map.contains_key("style");
 
             if looks_like_uniform {
                 let side = parse_border_side_value(value)?;
-                return Some(Border::new(side.clone(), side.clone(), side.clone(), side));
+                let mut border = Border::new(side.clone(), side.clone(), side.clone(), side);
+                border.gradient = gradient;
+                return Some(border);
             }
 
             let mut top = None;
@@ -2357,7 +2524,9 @@ pub(crate) fn parse_border_value(value: &Value) -> Option<Border> {
             let left_side = left.unwrap_or(BorderSide::identity());
             let right_side = right.unwrap_or(BorderSide::identity());
 
-            Some(Border::new(top_side, right_side, bottom_side, left_side))
+            let mut border = Border::new(top_side, right_side, bottom_side, left_side);
+            border.gradient = gradient;
+            Some(border)
         }
         _ => None,
     }
@@ -2478,7 +2647,10 @@ pub(crate) fn parse_shadow_value(value: &Value) -> Option<Shadow> {
         let blur = map.get("blur").and_then(value_to_f32).unwrap_or(0.0);
         let offset_x = map.get("offset_x").and_then(value_to_f32).unwrap_or(0.0);
         let offset_y = map.get("offset_y").and_then(value_to_f32).unwrap_or(0.0);
-        let spread = map.get("spread").and_then(value_to_f32).unwrap_or(0.0).max(0.0);
+        // A negative spread shrinks the silhouette (CSS's `0 16px 40px
+        // -16px`: a long drop that stays inside the box's width, so it
+        // reads as lift rather than as a halo). A text shadow ignores it.
+        let spread = map.get("spread").and_then(value_to_f32).unwrap_or(0.0);
         Some(Shadow {
             color,
             blur,
@@ -2508,5 +2680,34 @@ pub(crate) fn parse_flex_alignment(value: &str) -> Option<Alignment> {
         "space_between" => Some(Alignment::SpaceBetween),
         "space_around" => Some(Alignment::SpaceAround),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod font_feature_tests {
+    use super::*;
+
+    /// `font_features` reads a map of tag to number or bool, sorted by tag
+    /// so the shaped run is stable, and drops a key too long or short to
+    /// be a tag.
+    #[test]
+    fn the_style_key_reads_tags_and_drops_what_cannot_be_one() {
+        let mut features = HashMap::new();
+        features.insert("tnum".to_string(), Value::Integer(1));
+        features.insert("lnum".to_string(), Value::Boolean(true));
+        features.insert("kern".to_string(), Value::Boolean(false));
+        features.insert("toolong".to_string(), Value::Integer(1));
+        let mut map = HashMap::new();
+        map.insert("font_features".to_string(), Value::Map(features.into()));
+        let mut style = TextStyle::default();
+        apply_text_style_from_map(&mut style, &map);
+        assert_eq!(
+            style.font_features,
+            vec![
+                ("kern".to_string(), 0),
+                ("lnum".to_string(), 1),
+                ("tnum".to_string(), 1),
+            ]
+        );
     }
 }

@@ -687,6 +687,27 @@ impl VM {
                     self.stack.truncate(start);
                     self.push(Value::Map(map.into()))?;
                 }
+                OpCode::MergeMap => {
+                    let over = self.pop()?;
+                    let Value::Map(over) = over else {
+                        return Err(VMError::InvalidOperation(format!(
+                            "`...` in a map literal needs a map, got {over}"
+                        )));
+                    };
+                    match self.stack.last_mut() {
+                        Some(Value::Map(base)) => {
+                            let base = Rc::make_mut(base);
+                            for (key, value) in over.iter() {
+                                base.insert(key.clone(), value.clone());
+                            }
+                        }
+                        _ => {
+                            return Err(VMError::InvalidOperation(
+                                "MergeMap: no map beneath the spread".to_string(),
+                            ))
+                        }
+                    }
+                }
                 OpCode::GetIndex => {
                     let index_val = self.pop()?;
                     let object = self.pop()?;

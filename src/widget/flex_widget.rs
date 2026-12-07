@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::animation::AnimationState;
+use super::animation::{AnimationState, Spring, TransitionConfig};
 use super::event::*;
 use super::point::*;
 use super::rect::*;
@@ -44,6 +44,19 @@ pub struct FlexWidget {
     /// Take hover from the parent rather than the pointer
     /// ([`Widget::hovers_with_parent`]).
     pub hover_with_parent: bool,
+    /// `cycle:` — breathe between the declared style and a peak, forever
+    /// ([`Cycle`]).
+    pub cycle: Option<Cycle>,
+    /// Seconds since this widget was built. Drives [`Self::cycle`] and a
+    /// spinning conic gradient; advanced only while one of them is
+    /// declared, so a still widget costs nothing per frame.
+    pub clock: f32,
+    /// Where the pointer is over the border box, each axis from `-0.5`
+    /// (left / top edge) to `0.5`, while it is over it.
+    pointer: Option<(f32, f32)>,
+    /// The tilt's live rotation about `x` and `y`, in degrees. Present
+    /// while a `tilt` is declared or the box is still easing back to level.
+    tilt: Option<(Spring, Spring)>,
     pub block_interactions: bool,
     /// Lay the children out **on top of one another** rather than in a
     /// flow: every child takes the whole content box, and the last one
@@ -606,6 +619,10 @@ impl FlexWidget {
             exit_style: None,
             hovered: false,
             hover_with_parent: false,
+            cycle: None,
+            clock: 0.0,
+            pointer: None,
+            tilt: None,
             block_interactions: true,
             stack: false,
             layout: None,
@@ -689,6 +706,10 @@ impl FlexWidget {
             exit_style: None,
             hovered: false,
             hover_with_parent: false,
+            cycle: None,
+            clock: 0.0,
+            pointer: None,
+            tilt: None,
             block_interactions: true,
             stack: false,
             layout: None,
@@ -824,9 +845,78 @@ impl FlexWidget {
     /// `self.style` with the resulting interpolated values. Called once
     /// per frame before layout so the layout pass observes the animated
     /// values directly.
+    /// Whether this widget moves on its own every frame, wanted or not: a
+    /// `cycle`, or a gradient that spins.
+    fn is_perpetual(&self) -> bool {
+        self.cycle.is_some()
+            || self
+                .style
+                .border
+                .gradient
+                .as_ref()
+                .is_some_and(|g| g.is_perpetual())
+            || self
+                .style
+                .background_gradient
+                .as_ref()
+                .is_some_and(|g| g.is_perpetual())
+    }
+
+    /// Advance what moves without being asked: the clock behind `cycle`
+    /// and a spinning gradient, and the tilt's springs toward the pointer
+    /// (or back to level once it has gone). Paint only, every part of it.
+    fn tick_ambient(&mut self, dt: f32) -> TickResult {
+        let mut result = TickResult::NONE;
+        if self.is_perpetual() {
+            self.clock += dt;
+            result.needs_repaint = true;
+            result.still_animating = true;
+        }
+        let target = match (self.style.tilt, self.hovered, self.pointer) {
+            // The side under the pointer presses away: pointer right turns
+            // the box about `y` so its right edge recedes, pointer high
+            // turns it about `x` so its top edge does.
+            (Some(tilt), true, Some((fx, fy))) => {
+                Some((-2.0 * fy * tilt.angle, 2.0 * fx * tilt.angle))
+            }
+            (Some(_), _, _) => Some((0.0, 0.0)),
+            (None, _, _) => None,
+        };
+        let config = self.style.transitions.tilt.unwrap_or(TransitionConfig::TILT);
+        let springs = match (self.tilt.as_mut(), target) {
+            (Some(springs), _) => springs,
+            (None, Some(_)) => self
+                .tilt
+                .insert((Spring::new(0.0, config), Spring::new(0.0, config))),
+            (None, None) => return result,
+        };
+        let (to_x, to_y) = target.unwrap_or((0.0, 0.0));
+        springs.0.set_target(to_x);
+        springs.1.set_target(to_y);
+        let moving_x = springs.0.tick(dt);
+        let moving_y = springs.1.tick(dt);
+        if moving_x || moving_y {
+            result.needs_repaint = true;
+            result.still_animating = true;
+        } else if target.is_none() {
+            // Level again with no tilt declared: nothing left to hold.
+            self.tilt = None;
+        }
+        result
+    }
+
+    /// The tilt's current rotation about `x` and `y`, in degrees.
+    fn tilt_rotation(&self) -> (f32, f32) {
+        self.tilt
+            .as_ref()
+            .map(|(x, y)| (x.current, y.current))
+            .unwrap_or((0.0, 0.0))
+    }
+
     pub fn tick_own_animations(&mut self, dt: f32) -> TickResult {
+        let ambient = self.tick_ambient(dt);
         if self.animations.is_empty() {
-            return TickResult::NONE;
+            return ambient;
         }
         let still_moving = self.animations.tick(dt);
         let layout_effects = self.animations.has_layout_effects();
@@ -877,7 +967,7 @@ impl FlexWidget {
             needs_repaint: true,
             needs_layout: layout_effects && still_moving,
             needs_boundary_layout: false,
-            still_animating: still_moving,
+            still_animating: still_moving || ambient.still_animating,
         }
     }
 
@@ -1211,6 +1301,7 @@ impl Widget for FlexWidget {
             let own_paint_changed = !self
                 .declared_style
                 .paint_equal(&new_flex_widget.declared_style)
+                || self.cycle != new_flex_widget.cycle
                 || match (&self.hover_style, &new_flex_widget.hover_style) {
                     (None, None) => false,
                     (Some(a), Some(b)) => !a.paint_equal(b),
@@ -1230,6 +1321,9 @@ impl Widget for FlexWidget {
             self.exit_style = new_flex_widget.exit_style.clone();
             self.block_interactions = new_flex_widget.block_interactions;
             self.hover_with_parent = new_flex_widget.hover_with_parent;
+            // The clock carries on: a cycle restated by a rerender keeps
+            // breathing where it was rather than starting over.
+            self.cycle = new_flex_widget.cycle;
             self.key = new_flex_widget.key.clone();
             std::mem::swap(
                 &mut self.event_listeners,
@@ -2143,14 +2237,58 @@ impl Widget for FlexWidget {
         }
     }
 
+    fn hover_point(&mut self, point: Option<&Point>) {
+        if self.style.tilt.is_none() {
+            self.pointer = None;
+            return;
+        }
+        self.pointer = match (point, self.border_box()) {
+            (Some(p), Some(b)) if b.width > 0.0 && b.height > 0.0 => Some((
+                ((p.x() - b.x) / b.width - 0.5).clamp(-0.5, 0.5),
+                ((p.y() - b.y) / b.height - 0.5).clamp(-0.5, 0.5),
+            )),
+            _ => None,
+        };
+    }
+
     fn key(&self) -> Option<&str> {
         self.key.as_deref()
     }
 
     fn render_effects(&self) -> Option<crate::widget::RenderEffects> {
         let style = self.effective_style();
-        let has_opacity = !style.opacity.is_opaque();
-        let has_transform = !style.transform.is_identity();
+        let (width, height) = self
+            .layout
+            .as_ref()
+            .map(|r| (r.width, r.height))
+            .unwrap_or((0.0, 0.0));
+        let mut opacity = style.opacity.value();
+        let mut transform = style.transform.resolved(width, height);
+        // A breath leans the declared look toward its peak.
+        if let Some(cycle) = self.cycle.as_ref() {
+            let w = cycle.weight(self.clock);
+            if let Some(peak) = cycle.opacity {
+                opacity += (peak.clamp(0.0, 1.0) - opacity) * w;
+            }
+            if let Some(peak) = cycle.transform.as_ref() {
+                transform = transform.lerp(&peak.resolved(width, height), w);
+            }
+        }
+        // The tilt turns on top of whatever the transform already says;
+        // a transform with no viewpoint of its own borrows the tilt's.
+        let (tilt_x, tilt_y) = self.tilt_rotation();
+        if tilt_x != 0.0 || tilt_y != 0.0 {
+            transform.rotate_x += tilt_x;
+            transform.rotate_y += tilt_y;
+            if transform.perspective == 0.0 {
+                transform.perspective = style
+                    .tilt
+                    .map(|t| t.perspective)
+                    .unwrap_or(Tilt::DEFAULT_PERSPECTIVE);
+            }
+        }
+        let has_opacity = opacity < 1.0;
+        let has_transform = !transform.is_identity();
         if !has_opacity && !has_transform {
             return None;
         }
@@ -2163,14 +2301,9 @@ impl Widget for FlexWidget {
             .as_ref()
             .map(|r| style.transform_origin.pivot_in(r))
             .unwrap_or((0.0, 0.0));
-        let (width, height) = self
-            .layout
-            .as_ref()
-            .map(|r| (r.width, r.height))
-            .unwrap_or((0.0, 0.0));
         Some(crate::widget::RenderEffects {
-            opacity: style.opacity.value(),
-            transform: style.transform.resolved(width, height),
+            opacity,
+            transform,
             pivot_x,
             pivot_y,
         })
@@ -2270,6 +2403,14 @@ impl Widget for FlexWidget {
         {
             let old_rendered = self.style.clone();
             self.exiting = true;
+            // The way out moves on the exit's own springs. `retarget` keeps
+            // a live spring's config, so a spring left over from the entry
+            // (or a hover) would carry the exit at its pace instead: a
+            // soft entrance spring still creeping by a hundredth of a
+            // pixel turned a 0.3 s exit drift into a 2 s one. Starting
+            // fresh from the rendered style loses only the velocity, and
+            // the exit starts from where the widget is drawn either way.
+            self.animations = AnimationState::default();
             self.animations.retarget(&old_rendered, &exit);
             if !self.animations.is_empty() {
                 return true;
@@ -2468,7 +2609,8 @@ impl Widget for FlexWidget {
 
             // The drop shadow casts first — everything else (backdrop
             // capture, background, border, children) paints on top of it.
-            if let Some(shadow) = style.shadow.as_ref() {
+            // CSS lists the top layer first, so the last is cast first.
+            for shadow in style.shadows.iter().rev() {
                 ctx.draw_shadow(
                     border_box_x,
                     border_box_y,
@@ -2489,14 +2631,14 @@ impl Widget for FlexWidget {
                 .map(|bf| bf.is_active())
                 .unwrap_or(false);
             if backdrop_active {
-                let sigma = style.backdrop_filter.unwrap().blur;
+                let filter = style.backdrop_filter.unwrap();
                 ctx.push_backdrop_blur(
                     border_box_x,
                     border_box_y,
                     border_box_width,
                     border_box_height,
                     &style.corners,
-                    sigma,
+                    &filter,
                 );
             }
 
@@ -2532,6 +2674,18 @@ impl Widget for FlexWidget {
                 }
             }
 
+            // The gradient lies over the fill, inside the glass.
+            if let Some(gradient) = style.background_gradient.as_ref() {
+                ctx.fill_gradient(
+                    border_box_x,
+                    border_box_y,
+                    border_box_width,
+                    border_box_height,
+                    &style.corners,
+                    &gradient.at_time(self.clock),
+                );
+            }
+
             if backdrop_active {
                 ctx.pop_backdrop_blur();
             }
@@ -2551,8 +2705,19 @@ impl Widget for FlexWidget {
                 );
             }
 
+            // A spinning edge is drawn where its clock has turned it.
+            let turned;
+            let border = match style.border.gradient.as_ref() {
+                Some(g) if g.is_perpetual() => {
+                    let mut b = style.border.clone();
+                    b.gradient = Some(g.at_time(self.clock));
+                    turned = b;
+                    &turned
+                }
+                _ => &style.border,
+            };
             ctx.draw_border(
-                &style.border,
+                border,
                 border_box_x,
                 border_box_y,
                 border_box_width,
@@ -2688,6 +2853,7 @@ mod tests {
         LayoutContext {
             font_collection: None,
             default_font: None,
+            default_font_features: &[],
             measure_grow_width_as_shrink: false,
             measure_grow_height_as_shrink: false,
             pass: 0,
@@ -4215,6 +4381,37 @@ mod tests {
             flex.animations.background_color.is_some(),
             "exit animation should be running"
         );
+    }
+
+    /// An exit moves on the exit's declared spring even when a spring from
+    /// the entry is still live on the same property: `retarget` alone keeps
+    /// a live spring's config, so the soft entrance spring used to carry
+    /// the exit at its own pace.
+    #[test]
+    fn an_exit_moves_on_its_own_spring_over_a_live_entry_spring() {
+        use crate::widget::animation::{TransformSprings, TransitionConfig};
+        let soft = TransitionConfig { stiffness: 32.0, damping: 11.5, delay: 0.0 };
+        let snappy = TransitionConfig { stiffness: 680.0, damping: 52.0, delay: 0.0 };
+
+        let mut w = FlexWidget::new();
+        w.declared_style.transitions.transform = Some(soft);
+        w.style = w.declared_style.clone();
+        // The entry's spring, still creeping the last hundredth of a pixel.
+        let mut creeping = w.style.transform.clone();
+        creeping.translate_y = 0.01;
+        let mut entry = TransformSprings::new(&creeping, soft);
+        entry.set_target(&w.style.transform);
+        w.animations.transform = Some(entry);
+
+        let mut exit = w.declared_style.clone();
+        exit.transform.translate_x = -12.0;
+        exit.transitions.transform = Some(snappy);
+        w.exit_style = Some(exit);
+
+        assert!(w.begin_exit());
+        let springs = w.animations.transform.as_ref().expect("the exit animates");
+        assert_eq!(springs.translate_x.config.stiffness, 680.0);
+        assert_eq!(springs.translate_x.target, -12.0);
     }
 
     #[test]

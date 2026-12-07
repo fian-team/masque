@@ -496,6 +496,11 @@ fn hover_in_literal(
             hover_in_function(func, line, col, decls)
         }
         Literal::Map(map) if contains(&map.span, line, col) => {
+            for (_, base) in &map.spreads {
+                if let Some(info) = hover_in_expression(base, line, col, decls) {
+                    return Some(info);
+                }
+            }
             for (key, value) in &map.properties {
                 if ident_contains(key, line, col) {
                     return Some(HoverInfo::Property { name: key.get() });

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::parser::{
-    Block, Call, Expression, ForLoopExpression, Function, Literal, MatchExpression, Operator,
+    Block, Call, Expression, ForLoopExpression, Function, Identifier, Literal, MatchExpression, Operator,
     Statement, SyntaxError,
 };
 use crate::runtime::error::VMError;
@@ -582,7 +582,8 @@ impl Compiler {
             | OpCode::And
             | OpCode::Or
             | OpCode::ArrayJoin
-            | OpCode::GetIndex => -1,
+            | OpCode::GetIndex
+            | OpCode::MergeMap => -1,
 
             // Pop 2n key-value pairs, push 1
             OpCode::Map(n) => -(2 * *n as i32 - 1),
@@ -1609,14 +1610,28 @@ impl Compiler {
                 self.compile_function(func, "fn")?;
                 Ok(())
             }
+            Literal::Map(map) if map.spreads.is_empty() => {
+                self.compile_map_run(&map.properties)?;
+                Ok(())
+            }
             Literal::Map(map) => {
-                let n = map.properties.len() as u16;
-                for (key_ident, value_expr) in &map.properties {
-                    let key_const = self.chunk().add_constant(Value::String(key_ident.get()));
-                    self.emit(OpCode::Constant(key_const));
-                    self.compile_expression(value_expr)?;
+                // In source order: each spread, and each run of written
+                // keys between them, merges over what came before.
+                self.emit(OpCode::Map(0));
+                let mut at = 0;
+                for (before, base) in &map.spreads {
+                    if *before > at {
+                        self.compile_map_run(&map.properties[at..*before])?;
+                        self.emit(OpCode::MergeMap);
+                        at = *before;
+                    }
+                    self.compile_expression(base)?;
+                    self.emit(OpCode::MergeMap);
                 }
-                self.emit(OpCode::Map(n));
+                if at < map.properties.len() {
+                    self.compile_map_run(&map.properties[at..])?;
+                    self.emit(OpCode::MergeMap);
+                }
                 Ok(())
             }
             Literal::Array(array) => {
@@ -1644,6 +1659,17 @@ impl Compiler {
                 Ok(())
             }
         }
+    }
+
+    /// Push one map holding `properties`, as a literal with no spread.
+    fn compile_map_run(&mut self, properties: &[(Identifier, Expression)]) -> Result<(), VMError> {
+        for (key_ident, value_expr) in properties {
+            let key_const = self.chunk().add_constant(Value::String(key_ident.get()));
+            self.emit(OpCode::Constant(key_const));
+            self.compile_expression(value_expr)?;
+        }
+        self.emit(OpCode::Map(properties.len() as u16));
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

@@ -1623,6 +1623,17 @@ impl Parser {
         while self.current < self.input.len()
             && self.input[self.current].token_type != scanner::TokenType::RightBracket
         {
+            if self.next_is(vec![scanner::TokenType::Spread]) {
+                self.consume_if(scanner::TokenType::Spread)?;
+                let base = self.expression()?;
+                if self.current < self.input.len()
+                    && self.input[self.current].token_type != scanner::TokenType::RightBracket
+                {
+                    self.consume_if(scanner::TokenType::Comma)?;
+                }
+                map.spread(base);
+                continue;
+            }
             let identifier = self.consume_if_identifier()?;
             self.consume_if(scanner::TokenType::Colon)?;
             let expression = self.expression()?;

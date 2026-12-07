@@ -72,6 +72,7 @@ pub struct TextInputWidget {
     /// with the same fonts layout used. See `text_layout`.
     measure_fc: Option<FontCollection>,
     measure_font: Option<String>,
+    measure_features: Vec<FontFeature>,
     /// Horizontal scroll offset (logical px) keeping the caret in view for a
     /// single-line input whose text overflows the box. Always 0 in the
     /// wrapping (multi-line) case.
@@ -87,6 +88,14 @@ pub struct TextInputWidget {
 }
 
 impl TextInputWidget {
+    /// The defaults cached at `layout()`, for measuring outside it.
+    fn measure_defaults(&self) -> text_layout::TextDefaults<'_> {
+        text_layout::TextDefaults {
+            font: self.measure_font.as_deref(),
+            features: &self.measure_features,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             value: String::new(),
@@ -103,6 +112,7 @@ impl TextInputWidget {
             layout: None,
             measure_fc: None,
             measure_font: None,
+            measure_features: Vec::new(),
             scroll_x: 0.0,
             scroll_y: 0.0,
             multiline: None,
@@ -352,7 +362,7 @@ impl TextInputWidget {
         }
         let run_w = text_layout::measure(
             self.measure_fc.as_ref(),
-            self.measure_font.as_deref(),
+            self.measure_defaults(),
             &self.run_style(focused),
             text,
             f32::INFINITY,
@@ -377,7 +387,7 @@ impl TextInputWidget {
         let (text_x, text_y, content_w, _ch, wrap_w) = self.text_geometry(true)?;
         let caret = text_layout::caret_geometry(
             self.measure_fc.as_ref(),
-            self.measure_font.as_deref(),
+            self.measure_defaults(),
             &self.run_style(true),
             &self.value,
             wrap_w,
@@ -426,7 +436,7 @@ impl TextInputWidget {
         let local_y = point.y() - text_y + self.scroll_y;
         text_layout::glyph_index_at(
             self.measure_fc.as_ref(),
-            self.measure_font.as_deref(),
+            self.measure_defaults(),
             &self.run_style(true),
             &self.value,
             wrap_w,
@@ -449,7 +459,7 @@ impl TextInputWidget {
         self.scroll_y = 0.0;
         let caret = text_layout::caret_geometry(
             self.measure_fc.as_ref(),
-            self.measure_font.as_deref(),
+            self.measure_defaults(),
             &self.run_style(true),
             &self.value,
             wrap_w,
@@ -474,7 +484,12 @@ impl TextInputWidget {
     fn update_scroll_y(&mut self, content_h: f32, wrap_w: f32) {
         let style = self.run_style(true);
         let fc = self.measure_fc.as_ref();
-        let font = self.measure_font.as_deref();
+        // Field by field, not `measure_defaults()`, so the borrow does not
+        // cover `scroll_y`, which this writes.
+        let font = text_layout::TextDefaults {
+            font: self.measure_font.as_deref(),
+            features: &self.measure_features,
+        };
         let caret = text_layout::caret_geometry(
             fc,
             font,
@@ -599,7 +614,7 @@ impl Widget for TextInputWidget {
         sibling_basis: f32,
     ) -> (f32, f32) {
         let fc = ctx.font_collection;
-        let font = ctx.default_font;
+        let font = ctx.text_defaults();
         let chrome_w = self.style.margin.get_left()
             + self.style.margin.get_right()
             + self.style.padding.get_left()
@@ -831,6 +846,7 @@ impl Widget for TextInputWidget {
         // Cache the fonts so render/events can measure with the same collection.
         self.measure_fc = ctx.font_collection.cloned();
         self.measure_font = ctx.default_font.map(|s| s.to_string());
+        self.measure_features = ctx.default_font_features.to_vec();
 
         let (width, height) = self.get_dimensions(
             ctx,
@@ -941,7 +957,7 @@ impl Widget for TextInputWidget {
             let sel = crate::widget::style::Color::new(51, 153, 255, 90);
             for (rx, ry, rw, rh) in text_layout::selection_rects(
                 self.measure_fc.as_ref(),
-                self.measure_font.as_deref(),
+                self.measure_defaults(),
                 &run_style,
                 &self.value,
                 wrap_w,
@@ -969,7 +985,7 @@ impl Widget for TextInputWidget {
         if focused {
             let caret = text_layout::caret_geometry(
                 self.measure_fc.as_ref(),
-                self.measure_font.as_deref(),
+                self.measure_defaults(),
                 &run_style,
                 &self.value,
                 wrap_w,

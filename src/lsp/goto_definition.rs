@@ -262,7 +262,7 @@ fn def_in_literal(
             def_in_function(func, line, col, defs)
         }
         Literal::Map(map) if contains(&map.span, line, col) => {
-            for (_, value) in &map.properties {
+            for value in map.values() {
                 if let Some(span) = def_in_expression(value, line, col, defs) {
                     return Some(span);
                 }

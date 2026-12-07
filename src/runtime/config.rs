@@ -26,6 +26,10 @@ pub struct RuntimeConfig {
     pub embedded_sources: HashMap<PathBuf, String>,
     pub fonts: Vec<FontEntry>,
     pub default_font: Option<String>,
+    /// OpenType features every text is shaped with unless its style says
+    /// otherwise (`font_features`), such as lining figures for a face whose
+    /// default numerals are old-style.
+    pub default_font_features: Vec<crate::widget::style::FontFeature>,
     /// Custom widget factories keyed by lowercased type name. These are merged
     /// into the runtime's [`WidgetRegistry`] on creation, overriding built-in
     /// types if the names collide.
@@ -110,6 +114,20 @@ impl RuntimeConfig {
     /// specify their own `font` style property.
     pub fn with_default_font(mut self, family: impl Into<String>) -> Self {
         self.default_font = Some(family.into());
+        self
+    }
+
+    /// Set the OpenType features every text is shaped with, as tag and
+    /// value (`[("lnum", 1)]` for lining figures). A text's own
+    /// `font_features` replaces the value of any tag it names.
+    pub fn with_default_font_features<T: Into<String>>(
+        mut self,
+        features: impl IntoIterator<Item = (T, i32)>,
+    ) -> Self {
+        self.default_font_features = features
+            .into_iter()
+            .map(|(tag, value)| (tag.into(), value))
+            .collect();
         self
     }
 

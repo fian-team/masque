@@ -159,7 +159,7 @@ fn walk(expression: &Expression, local: &mut Vec<String>, found: &mut BTreeSet<S
             }
         }
         Expression::Literal(Literal::Map(map)) => {
-            for (_, value) in &map.properties {
+            for value in map.values() {
                 walk(value, local, found);
             }
         }

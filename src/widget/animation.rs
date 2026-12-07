@@ -7,7 +7,8 @@
 //! scalar springs; the rendered style is recomputed on every frame tick.
 
 use super::style::{
-    Border, Color, CornerShape, Corners, FlexStyle, InnerGlow, Opacity, Spacing, Transform,
+    Border, Color, CornerShape, Corners, FlexStyle, InnerGlow, Opacity, Shadow, Spacing,
+    Transform,
 };
 
 /// Displacement below which a spring is considered at its target. Values
@@ -36,6 +37,18 @@ impl TransitionConfig {
     pub const DEFAULT: Self = Self {
         stiffness: 170.0,
         damping: 26.0,
+        delay: 0.0,
+    };
+}
+
+impl TransitionConfig {
+    /// What a tilt follows the pointer on when `transition:` names none:
+    /// soft enough not to shake under a jittery mouse, quick enough to
+    /// feel attached to it (motion's `stiffness: 220, damping: 18,
+    /// mass: 0.6`, rescaled to unit mass).
+    pub const TILT: Self = Self {
+        stiffness: 367.0,
+        damping: 30.0,
         delay: 0.0,
     };
 }
@@ -147,6 +160,15 @@ pub struct TransitionSet {
     pub opacity: Option<TransitionConfig>,
     pub transform: Option<TransitionConfig>,
     pub inner_glow: Option<TransitionConfig>,
+    /// Every layer of `shadows`. A layer present at only one end fades in
+    /// or out in place (see [`ShadowSprings`]).
+    pub shadow: Option<TransitionConfig>,
+    /// The spring a [`Tilt`](super::style::Tilt) follows the pointer on.
+    /// Unlike every other entry, leaving it out does not make the tilt
+    /// snap: a rotation that jumped to each new pointer position would
+    /// shake, so a tilt with no entry here follows on
+    /// [`TransitionConfig::TILT`].
+    pub tilt: Option<TransitionConfig>,
 }
 
 impl TransitionSet {
@@ -162,6 +184,7 @@ impl TransitionSet {
             || self.opacity.is_some()
             || self.transform.is_some()
             || self.inner_glow.is_some()
+            || self.shadow.is_some()
     }
 }
 
@@ -577,6 +600,10 @@ pub struct TransformSprings {
     pub scale_x: Spring,
     pub scale_y: Spring,
     pub rotate: Spring,
+    pub rotate_x: Spring,
+    pub rotate_y: Spring,
+    /// Carried, not sprung: a change of viewpoint snaps.
+    pub perspective: f32,
 }
 
 impl TransformSprings {
@@ -589,6 +616,9 @@ impl TransformSprings {
             scale_x: Spring::new(t.scale_x, cfg),
             scale_y: Spring::new(t.scale_y, cfg),
             rotate: Spring::new(t.rotate, cfg),
+            rotate_x: Spring::new(t.rotate_x, cfg),
+            rotate_y: Spring::new(t.rotate_y, cfg),
+            perspective: t.perspective,
         }
     }
 
@@ -600,6 +630,9 @@ impl TransformSprings {
         self.scale_x.set_target(t.scale_x);
         self.scale_y.set_target(t.scale_y);
         self.rotate.set_target(t.rotate);
+        self.rotate_x.set_target(t.rotate_x);
+        self.rotate_y.set_target(t.rotate_y);
+        self.perspective = t.perspective;
     }
 
     pub fn tick(&mut self, dt: f32) -> bool {
@@ -610,7 +643,9 @@ impl TransformSprings {
         let e = self.rotate.tick(dt);
         let f = self.translate_x_percent.tick(dt);
         let g = self.translate_y_percent.tick(dt);
-        a || b || c || d || e || f || g
+        let h = self.rotate_x.tick(dt);
+        let i = self.rotate_y.tick(dt);
+        a || b || c || d || e || f || g || h || i
     }
 
     pub fn current(&self) -> Transform {
@@ -622,6 +657,9 @@ impl TransformSprings {
             scale_x: self.scale_x.current,
             scale_y: self.scale_y.current,
             rotate: self.rotate.current,
+            rotate_x: self.rotate_x.current,
+            rotate_y: self.rotate_y.current,
+            perspective: self.perspective,
         }
     }
 
@@ -633,6 +671,8 @@ impl TransformSprings {
             && self.scale_x.is_settled()
             && self.scale_y.is_settled()
             && self.rotate.is_settled()
+            && self.rotate_x.is_settled()
+            && self.rotate_y.is_settled()
     }
 
     pub fn add_delay(&mut self, secs: f32) {
@@ -643,6 +683,139 @@ impl TransformSprings {
         self.scale_x.add_delay(secs);
         self.scale_y.add_delay(secs);
         self.rotate.add_delay(secs);
+        self.rotate_x.add_delay(secs);
+        self.rotate_y.add_delay(secs);
+    }
+}
+
+/// One shadow layer's springs: its colour and every scalar of its geometry.
+#[derive(Debug, Clone)]
+pub struct ShadowLayerSprings {
+    pub color: ColorSprings,
+    pub blur: Spring,
+    pub offset_x: Spring,
+    pub offset_y: Spring,
+    pub spread: Spring,
+}
+
+impl ShadowLayerSprings {
+    fn new(s: &Shadow, cfg: TransitionConfig) -> Self {
+        Self {
+            color: ColorSprings::new(s.color, cfg),
+            blur: Spring::new(s.blur, cfg),
+            offset_x: Spring::new(s.offset_x, cfg),
+            offset_y: Spring::new(s.offset_y, cfg),
+            spread: Spring::new(s.spread, cfg),
+        }
+    }
+
+    fn set_target(&mut self, s: &Shadow) {
+        self.color.set_target(s.color);
+        self.blur.set_target(s.blur);
+        self.offset_x.set_target(s.offset_x);
+        self.offset_y.set_target(s.offset_y);
+        self.spread.set_target(s.spread);
+    }
+
+    fn tick(&mut self, dt: f32) -> bool {
+        let r = [
+            self.color.tick(dt),
+            self.blur.tick(dt),
+            self.offset_x.tick(dt),
+            self.offset_y.tick(dt),
+            self.spread.tick(dt),
+        ];
+        r.iter().any(|v| *v)
+    }
+
+    fn current(&self) -> Shadow {
+        Shadow {
+            color: self.color.current(),
+            blur: self.blur.current.max(0.0),
+            offset_x: self.offset_x.current,
+            offset_y: self.offset_y.current,
+            spread: self.spread.current,
+        }
+    }
+
+    fn add_delay(&mut self, secs: f32) {
+        self.color.add_delay(secs);
+        self.blur.add_delay(secs);
+        self.offset_x.add_delay(secs);
+        self.offset_y.add_delay(secs);
+        self.spread.add_delay(secs);
+    }
+}
+
+/// Springs for a stack of shadow layers, matched by position as CSS
+/// matches `box-shadow` lists. When the two ends have different numbers
+/// of layers, the missing ones stand in as the present layer with no
+/// colour ([`Shadow::cleared`]): a hover that adds a raise to a resting
+/// lift fades the raise in where it will sit rather than growing it out
+/// of a point.
+#[derive(Debug, Clone)]
+pub struct ShadowSprings {
+    pub layers: Vec<ShadowLayerSprings>,
+}
+
+impl ShadowSprings {
+    pub fn new(from: &[Shadow], to: &[Shadow], cfg: TransitionConfig) -> Self {
+        let n = from.len().max(to.len());
+        let layers = (0..n)
+            .map(|i| {
+                let start = from
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| to[i].cleared());
+                ShadowLayerSprings::new(&start, cfg)
+            })
+            .collect();
+        let mut springs = Self { layers };
+        springs.set_target(to);
+        springs
+    }
+
+    pub fn set_target(&mut self, to: &[Shadow]) {
+        // A target with more layers than are live grows the stack; each
+        // new layer starts cleared, at its own geometry.
+        let cfg = self
+            .layers
+            .first()
+            .map(|l| l.blur.config)
+            .unwrap_or_default();
+        while self.layers.len() < to.len() {
+            let i = self.layers.len();
+            self.layers
+                .push(ShadowLayerSprings::new(&to[i].cleared(), cfg));
+        }
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            match to.get(i) {
+                Some(s) => layer.set_target(s),
+                // A layer the target lacks fades out where it stands.
+                None => {
+                    let here = layer.current();
+                    layer.set_target(&here.cleared());
+                }
+            }
+        }
+    }
+
+    pub fn tick(&mut self, dt: f32) -> bool {
+        let mut moving = false;
+        for layer in &mut self.layers {
+            moving |= layer.tick(dt);
+        }
+        moving
+    }
+
+    pub fn current(&self) -> Vec<Shadow> {
+        self.layers.iter().map(|l| l.current()).collect()
+    }
+
+    pub fn add_delay(&mut self, secs: f32) {
+        for layer in &mut self.layers {
+            layer.add_delay(secs);
+        }
     }
 }
 
@@ -662,6 +835,7 @@ pub struct AnimationState {
     pub opacity: Option<Spring>,
     pub transform: Option<TransformSprings>,
     pub inner_glow: Option<InnerGlowSprings>,
+    pub shadow: Option<ShadowSprings>,
 }
 
 impl AnimationState {
@@ -677,6 +851,7 @@ impl AnimationState {
             && self.opacity.is_none()
             && self.transform.is_none()
             && self.inner_glow.is_none()
+            && self.shadow.is_none()
     }
 
     /// Reconcile springs against `target`'s declared transitions. For each
@@ -875,6 +1050,17 @@ impl AnimationState {
         } else {
             self.inner_glow = None;
         }
+
+        // shadow
+        if let Some(cfg) = target.transitions.shadow {
+            if let Some(springs) = self.shadow.as_mut() {
+                springs.set_target(&target.shadows);
+            } else if old.shadows != target.shadows {
+                self.shadow = Some(ShadowSprings::new(&old.shadows, &target.shadows, cfg));
+            }
+        } else {
+            self.shadow = None;
+        }
     }
 
     /// Step each active spring by `dt`. Clears springs that have settled
@@ -960,6 +1146,13 @@ impl AnimationState {
                 self.inner_glow = None;
             }
         }
+        if let Some(springs) = self.shadow.as_mut() {
+            if springs.tick(dt) {
+                any_moving = true;
+            } else {
+                self.shadow = None;
+            }
+        }
 
         any_moving
     }
@@ -1002,6 +1195,9 @@ impl AnimationState {
         }
         if let Some(springs) = self.inner_glow.as_ref() {
             out.inner_glow = Some(springs.current());
+        }
+        if let Some(springs) = self.shadow.as_ref() {
+            out.shadows = springs.current();
         }
 
         out
@@ -1054,6 +1250,9 @@ impl AnimationState {
             s.add_delay(secs);
         }
         if let Some(s) = self.inner_glow.as_mut() {
+            s.add_delay(secs);
+        }
+        if let Some(s) = self.shadow.as_mut() {
             s.add_delay(secs);
         }
     }
@@ -1120,6 +1319,9 @@ fn transform_matches(a: &Transform, b: &Transform) -> bool {
         && (a.scale_x - b.scale_x).abs() < f32::EPSILON
         && (a.scale_y - b.scale_y).abs() < f32::EPSILON
         && (a.rotate - b.rotate).abs() < f32::EPSILON
+        && (a.rotate_x - b.rotate_x).abs() < f32::EPSILON
+        && (a.rotate_y - b.rotate_y).abs() < f32::EPSILON
+        && (a.perspective - b.perspective).abs() < f32::EPSILON
 }
 
 #[cfg(test)]

@@ -72,7 +72,10 @@ use crate::widget::{
     event::{Event, EventContext},
     image::ImageCache,
     point::Point,
-    style::{Border, Color, Corners, Direction, InnerGlow, Shadow, Size, TextStyle, Transform},
+    style::{
+        BackdropFilter, Border, Color, Corners, Direction, Gradient, InnerGlow, Shadow, Size,
+        TextStyle, Transform,
+    },
 };
 
 /// Context passed through the layout tree during a layout pass.
@@ -83,6 +86,8 @@ use crate::widget::{
 pub struct LayoutContext<'a> {
     pub font_collection: Option<&'a FontCollection>,
     pub default_font: Option<&'a str>,
+    /// The runtime's default OpenType features, beside its default font.
+    pub default_font_features: &'a [crate::widget::style::FontFeature],
     /// While a `Shrink` parent measures its own WIDTH, `Grow`-width
     /// descendants resolve as `Shrink` (their content size). A shrink
     /// parent has no leftover space for a grow child to claim — without
@@ -113,6 +118,14 @@ pub struct LayoutContext<'a> {
 static LAYOUT_PASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl<'a> LayoutContext<'a> {
+    /// What text with no say of its own falls back to.
+    pub fn text_defaults(&self) -> text_layout::TextDefaults<'a> {
+        text_layout::TextDefaults {
+            font: self.default_font,
+            features: self.default_font_features,
+        }
+    }
+
     /// A number no earlier layout pass was given, for [`Self::pass`].
     pub fn next_pass() -> u64 {
         LAYOUT_PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -388,6 +401,7 @@ pub struct UI {
     /// Default font family applied to all text widgets that don't specify
     /// their own `font` in their style.
     pub default_font: Option<String>,
+    pub default_font_features: Vec<crate::widget::style::FontFeature>,
     /// Last dimensions passed to `layout()`. A layout pass is forced when
     /// the dimensions change even if `needs_layout` is false, because
     /// grow/shrink sizing depends on the available space.
@@ -520,6 +534,7 @@ impl UI {
             focused: None,
             font_collection: None,
             default_font: None,
+            default_font_features: Vec::new(),
             last_layout_width: 0.0,
             last_layout_height: 0.0,
             #[cfg(debug_assertions)]
@@ -651,6 +666,10 @@ impl UI {
 
     pub fn set_default_font(&mut self, name: String) {
         self.default_font = Some(name);
+    }
+
+    pub fn set_default_font_features(&mut self, features: Vec<crate::widget::style::FontFeature>) {
+        self.default_font_features = features;
     }
 
     /// Dispatch a `scroll` event and report both what claimed it and what
@@ -1579,6 +1598,7 @@ impl UI {
 
         let was_hovered = widget.is_hovered();
         widget.set_hovered(hit);
+        widget.hover_point(hit.then_some(point));
         let mut changed = was_hovered != hit;
 
         if !was_hovered && hit {
@@ -1678,6 +1698,7 @@ impl UI {
         let ctx = LayoutContext {
             font_collection: self.font_collection.as_ref(),
             default_font: self.default_font.as_deref(),
+            default_font_features: &self.default_font_features,
             measure_grow_width_as_shrink: false,
             measure_grow_height_as_shrink: false,
             pass: LayoutContext::next_pass(),
@@ -1727,6 +1748,7 @@ impl UI {
         let ctx = LayoutContext {
             font_collection: self.font_collection.as_ref(),
             default_font: self.default_font.as_deref(),
+            default_font_features: &self.default_font_features,
             measure_grow_width_as_shrink: false,
             measure_grow_height_as_shrink: false,
             pass: LayoutContext::next_pass(),
@@ -2211,9 +2233,9 @@ pub trait RenderContext {
     fn pop_effects(&mut self) {}
 
     /// Begin a backdrop-filter layer over the rect `(x, y, w, h)`,
-    /// clipped to `radii`. Skia-style backends apply a Gaussian blur
-    /// of `sigma` to the canvas content already painted under the
-    /// rect; the layer is then ready to receive the panel's own
+    /// clipped to `radii`. Skia-style backends apply the filter's
+    /// Gaussian blur, then its saturation, to the canvas content already
+    /// painted under the rect; the layer is then ready to receive the panel's own
     /// translucent paint, which composites *on top* of the blurred
     /// capture. Backends that can't do backdrop sampling can leave
     /// this a no-op — the panel still renders, just without the
@@ -2225,7 +2247,22 @@ pub trait RenderContext {
         _w: f32,
         _h: f32,
         _corners: &Corners,
-        _sigma: f32,
+        _filter: &BackdropFilter,
+    ) {
+    }
+
+    /// Fill the rect `(x, y, w, h)`, clipped to `corners`, with a
+    /// gradient (see [`Gradient`] for the conventions every backend must
+    /// keep). Default impl is a no-op so non-Skia backends compile; the
+    /// box still draws its solid fill.
+    fn fill_gradient(
+        &mut self,
+        _x: f32,
+        _y: f32,
+        _w: f32,
+        _h: f32,
+        _corners: &Corners,
+        _gradient: &Gradient,
     ) {
     }
 
@@ -2578,6 +2615,13 @@ pub trait Widget: Downcast {
     /// use this flag to decide whether to merge the override into their
     /// effective style.
     fn set_hovered(&mut self, _hovered: bool) {}
+
+    /// Where the pointer is while it is over this widget, in the same
+    /// parent-relative space as [`Widget::contains_point`]; `None` once it
+    /// is not. Called on every pointer move, after [`Widget::set_hovered`],
+    /// for the widgets that answer to *where* in them the pointer is rather
+    /// than only *whether* — a `Flex` with a `tilt`. Default: ignored.
+    fn hover_point(&mut self, _point: Option<&Point>) {}
 
     /// Whether this widget takes its hover from its parent rather than
     /// from the pointer: hovered exactly while the parent is, wherever

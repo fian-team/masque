@@ -184,6 +184,17 @@ let name = "Masque";
 state count = 0;          // persists across rerenders
 ```
 
+### Maps and spread
+
+`...` spreads a map into a map literal as it spreads an array into an array. Entries apply in source order and a later one wins, so a key written after a spread overrides it. This is how a style fragment is shared: name the look once and spread it into every widget that wears it.
+
+```masque
+let glass = { background_color: c, backdrop_filter: { blur: 24 }, corner_radius: 14 };
+Flex { style: { ...glass, width: 440, corner_radius: 8 } }   // radius 8 wins
+```
+
+Spreading anything but a map is a runtime error. The source scan of strict vocabulary checks only the keys written in the literal; the builder check sees the merged map, so a misspelled key in a fragment is still caught once a widget wears it.
+
 ### Functions
 
 ```masque
@@ -402,6 +413,8 @@ Flex {
 
 **A `Text`'s colour animates too**: `Text { style: { color: …, transition: { color: { stiffness: 250, damping: 30 } } } }` (or `transition: "spring"`) springs the ink on a new value from the document and on entering or leaving its `hover_style`. Colour is the only text property that animates — it is paint-only, so it never re-measures anything.
 
+**OpenType features**: `font_features: { lnum: 1, tnum: true }` turns features on (`1`/`true`) or off (`0`/`false`) by four-letter tag, on a `Text` or `TextInput`. The host sets app-wide defaults with `RuntimeConfig::with_default_font_features([("lnum", 1)])` (or `Masque::set_default_font_features`), which every text is shaped with; a tag a text names replaces the default's value for it, so `font_features: { lnum: 0 }` gives one text back the face's own figures. Defaults survive hot reload, like the default font.
+
 **`hover_with_parent: true`** (on `Flex` and `Text`) — the widget is hovered exactly while its parent is, wherever in the parent the pointer is, rather than only while the pointer is over the widget itself. It is how an icon inks in when its whole row is hovered (CSS's `.row:hover .icon`). It chains: set it on the icon *and* the box around it to reach the row.
 
 **`initial`** — style snapshot the widget is born at. The widget's first frame renders at `initial`; subsequent ticks spring toward the declared `style` (target). Without `initial`, the widget mounts at its declared style with no entry animation.
@@ -431,7 +444,9 @@ Use `Presence` for route boundaries; nest one per "slot" that should transition 
 
 #### Opacity and transform style properties
 
-`opacity` (number 0..1, default 1) and `transform` (`{ translate_x, translate_y, scale, scale_x, scale_y, rotate }`, default identity) are paint-only — they don't affect layout or hit-testing. `transform` pivots around the widget's center. Both are spring-animatable when listed in `transition:`.
+`opacity` (number 0..1, default 1) and `transform` (`{ translate_x, translate_y, scale, scale_x, scale_y, rotate, rotate_x, rotate_y, perspective }`, default identity) are paint-only — they don't affect layout or hit-testing. `transform` pivots around the widget's center. Both are spring-animatable when listed in `transition:`.
+
+`rotate_x` / `rotate_y` turn the box out of the screen in degrees, as CSS's `rotateX` / `rotateY` (positive tips the top, or the right, edge away), seen through `perspective` logical pixels (CSS `perspective()`; `0` is none and only squashes). The perspective snaps; the rotations spring.
 
 A translation is logical pixels, or a **percentage of the widget's own laid-out size** written as a string: `translate_x: "-100%"` slides a panel exactly its own width, whatever that width turns out to be. The percentage resolves against the layout rect at paint time, so it works in `initial:` and `exit:` — a page that enters from `translate_x: "-100%"` comes in from one page-width to the left.
 
@@ -452,6 +467,27 @@ Flex {
 ```
 
 **Cost.** `backdrop_filter` triggers a Skia `save_layer` with an `image_filter::blur` backdrop on every paint. Static panels at hub speed (~60fps with little behind them moving) cost a couple of ms; the same primitive on hot-path HUD elements painted over a moving 3D scene is much more expensive because the blurred capture can't be cached frame-to-frame. Use it for chrome that asks the player to slow down — not for combat-time HUD widgets. Sigma is *not* spring-animatable today; assigning a different `blur` value snaps.
+
+`backdrop_filter: { blur, saturate }` — `saturate` is a factor applied after the blur (`1` unchanged, `1.3` is CSS's `saturate(130%)`), which gives back the colour a blur averages away.
+
+#### Light on a surface: gradients, layered shadows, tilt, cycle
+
+**Gradients** follow CSS's conventions. `background_gradient:` paints over `background_color`; `border: { width, gradient }` paints the whole edge (one even ring at the top side's width) in place of the sides' colours.
+
+```masque
+{ kind: "linear", angle: 135, stops: [...] }          // 0 up, 90 right
+{ kind: "radial", center: { x: 0.5, y: 0.5 }, stops: [...] }   // closest-side ellipse
+{ kind: "conic", angle: 290, spin: 11, stops: [...] } // starts at `angle`, clockwise from up
+// a stop: { at: 0..1, color }
+```
+
+`spin` turns a conic gradient (seconds per turn): the light travelling round an edge. The widget keeps a clock while something on it moves by itself.
+
+**`shadow:`** takes one map or a list of layers, first on top (`box-shadow: a, b, c`); `spread` may be negative, which shrinks the silhouette so a long drop stays inside the box's width. `transition: { shadow }` springs every layer; a layer present at only one end fades in or out *in place*, so a hover that adds a raise to a resting lift fades it in where it sits.
+
+**`tilt: { angle, perspective? }`** — while hovered, the box turns toward the pointer: up to `angle` degrees at its edges, the side under the pointer pressed away, through `perspective` (default 1000). It follows on `transition: { tilt }` or a soft built-in spring (never snaps) and eases level when the pointer leaves. It composes with the transform, so a hover that rises (`hover_style: { transform: { translate_y: -4, scale: 1.02 } }`) rises and turns. Paint only: hit-testing sees the level box.
+
+**`cycle: { period, to: { opacity?, transform? } }`** (a widget property, beside `initial` / `exit`) breathes from the declared style to `to` and back once a `period`, on a cosine, forever — CSS's `animation: … ease-in-out infinite` with the peak at the middle.
 
 ### Lifecycle hooks (Phase 2)
 

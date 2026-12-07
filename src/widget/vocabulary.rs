@@ -61,6 +61,7 @@ pub const FLEX_PROPERTIES: &[&str] = &[
     "drag_move",
     "drag_payload",
     "drag_preview",
+    "cycle",
     "drag_start",
     "exit",
     "hover_style",
@@ -177,6 +178,7 @@ pub const CANVAS_PROPERTIES: &[&str] = &[
 pub const FLEX_STYLE_KEYS: &[&str] = &[
     "backdrop_filter",
     "background_color",
+    "background_gradient",
     "background_image",
     "border",
     "corner_chamfer",
@@ -199,6 +201,7 @@ pub const FLEX_STYLE_KEYS: &[&str] = &[
     "scroll_follow_end",
     "shadow",
     "stagger",
+    "tilt",
     "transform",
     "transform_origin",
     "transition",
@@ -211,6 +214,7 @@ pub const TEXT_STYLE_KEYS: &[&str] = &[
     "color",
     "decoration",
     "font",
+    "font_features",
     "height",
     "letter_spacing",
     "outline",
@@ -244,7 +248,7 @@ pub const WRAPS: &[&str] = &["nowrap", "wrap"];
 pub const SIZES: &[&str] = &["grow", "shrink"];
 pub const POSITION_KINDS: &[&str] = &["absolute", "relative", "static"];
 pub const TEXT_ALIGNS: &[&str] = &["center", "left", "right"];
-pub const FONT_WEIGHTS: &[&str] = &["bold", "light", "normal", "semi_bold"];
+pub const FONT_WEIGHTS: &[&str] = &["bold", "light", "medium", "normal", "semi_bold"];
 pub const DECORATIONS: &[&str] = &["none", "strikethrough", "underline"];
 pub const BORDER_STYLES: &[&str] = &["dashed", "dotted", "solid"];
 pub const SPRINGS: &[&str] = &["default", "spring"];
@@ -267,7 +271,10 @@ pub const SPACING_KEYS: &[&str] = &["bottom", "left", "right", "top"];
 pub const COLOR_KEYS: &[&str] = &["a", "b", "g", "r"];
 pub const CORNER_KEYS: &[&str] = &["bottom_left", "bottom_right", "top_left", "top_right"];
 pub const TRANSFORM_KEYS: &[&str] = &[
+    "perspective",
     "rotate",
+    "rotate_x",
+    "rotate_y",
     "scale",
     "scale_x",
     "scale_y",
@@ -278,7 +285,16 @@ pub const SHADOW_KEYS: &[&str] = &["blur", "color", "offset_x", "offset_y"];
 /// A box's shadow takes `spread` too (`Shadow`); a text shadow does not.
 pub const BOX_SHADOW_KEYS: &[&str] = &["blur", "color", "offset_x", "offset_y", "spread"];
 pub const INNER_GLOW_KEYS: &[&str] = &["blur", "color", "offset_x", "offset_y", "spread"];
-pub const BACKDROP_FILTER_KEYS: &[&str] = &["blur"];
+pub const BACKDROP_FILTER_KEYS: &[&str] = &["blur", "saturate"];
+/// `parse_gradient_value`: a gradient map, its kinds, a stop, a centre.
+pub const GRADIENT_KEYS: &[&str] = &["angle", "center", "kind", "spin", "stops"];
+pub const GRADIENT_KINDS: &[&str] = &["conic", "linear", "radial"];
+pub const GRADIENT_STOP_KEYS: &[&str] = &["at", "color"];
+/// `parse_tilt_value`.
+pub const TILT_KEYS: &[&str] = &["angle", "perspective"];
+/// `parse_cycle_value`, and the two properties its peak may name.
+pub const CYCLE_KEYS: &[&str] = &["period", "to"];
+pub const CYCLE_PEAK_KEYS: &[&str] = &["opacity", "transform"];
 pub const STAGGER_KEYS: &[&str] = &["exit_order", "exit_step", "step"];
 pub const TRANSITION_KEYS: &[&str] = &[
     "background_color",
@@ -291,15 +307,19 @@ pub const TRANSITION_KEYS: &[&str] = &[
     "margin",
     "opacity",
     "padding",
+    "shadow",
     "text_color",
     "text_size",
+    "tilt",
     "transform",
 ];
 /// What a Text's `transition:` map may name: colour is the one text
 /// property that animates.
 pub const TEXT_TRANSITION_KEYS: &[&str] = &["color"];
 pub const SPRING_KEYS: &[&str] = &["damping", "delay", "stiffness"];
-pub const BORDER_KEYS: &[&str] = &["bottom", "color", "left", "right", "style", "top", "width"];
+pub const BORDER_KEYS: &[&str] = &[
+    "bottom", "color", "gradient", "left", "right", "style", "top", "width",
+];
 pub const BORDER_SIDE_KEYS: &[&str] = &["color", "style", "width"];
 pub const POSITION_KEYS: &[&str] = &["type", "x", "y"];
 pub const GROW_KEYS: &[&str] = &["grow"];
@@ -509,6 +529,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
 enum Node<'a> {
     Str(&'a str),
     Map(Vec<(&'a str, Span, Node<'a>)>),
+    /// An array literal: a list of shadow layers, a gradient's stops.
+    List(Vec<Node<'a>>),
     Opaque,
 }
 
@@ -541,6 +563,9 @@ fn node_from_expression(expr: &Expression) -> Node<'_> {
                 .map(|(key, value)| (key.as_str(), key.span, node_from_expression(value)))
                 .collect(),
         ),
+        Expression::Literal(Literal::Array(array)) => {
+            Node::List(array.elements.iter().map(node_from_expression).collect())
+        }
         Expression::Grouping(g) => node_from_expression(&g.value),
         _ => Node::Opaque,
     }
@@ -554,6 +579,7 @@ fn node_from_value(value: &Value) -> Node<'_> {
                 .map(|(key, value)| (key.as_str(), Span::zero(), node_from_value(value)))
                 .collect(),
         ),
+        Value::Array(items) => Node::List(items.iter().map(node_from_value).collect()),
         _ => Node::Opaque,
     }
 }
@@ -655,7 +681,7 @@ impl<'a> Check<'a> {
         match node {
             Node::Str(_) => self.enum_value(span, path, node, SIZES, true),
             Node::Map(_) => self.map_keys(path, node, GROW_KEYS),
-            Node::Opaque => {}
+            Node::List(_) | Node::Opaque => {}
         }
     }
 
@@ -672,6 +698,7 @@ impl<'a> Check<'a> {
                 ("width", _) => {}
                 ("color", _) => self.map_keys(&child, value, COLOR_KEYS),
                 ("style", _) => self.enum_value(*span, &child, value, BORDER_STYLES, true),
+                ("gradient", _) => self.gradient(*span, &child, value),
                 ("top" | "right" | "bottom" | "left", false) => self.border_side(&child, value),
                 _ => self.key(*span, child, key, BORDER_KEYS),
             }
@@ -706,11 +733,11 @@ impl<'a> Check<'a> {
                     match value {
                         Node::Str(_) => self.enum_value(*span, &child, value, SPRINGS, false),
                         Node::Map(_) => self.map_keys(&child, value, SPRING_KEYS),
-                        Node::Opaque => {}
+                        Node::List(_) | Node::Opaque => {}
                     }
                 }
             }
-            Node::Opaque => {}
+            Node::List(_) | Node::Opaque => {}
         }
     }
 
@@ -727,7 +754,7 @@ impl<'a> Check<'a> {
                     }
                 }
             }
-            Node::Opaque => {}
+            Node::List(_) | Node::Opaque => {}
         }
     }
 
@@ -749,10 +776,22 @@ impl<'a> Check<'a> {
                 self.map_keys(path, value, INNER_GLOW_KEYS);
                 self.descend_color(path, value);
             }
-            "shadow" => {
-                self.map_keys(path, value, BOX_SHADOW_KEYS);
-                self.descend_color(path, value);
-            }
+            // One layer, or a list of them.
+            "shadow" => match value {
+                Node::List(layers) => {
+                    for (i, layer) in layers.iter().enumerate() {
+                        let child = format!("{path}[{i}]");
+                        self.map_keys(&child, layer, BOX_SHADOW_KEYS);
+                        self.descend_color(&child, layer);
+                    }
+                }
+                _ => {
+                    self.map_keys(path, value, BOX_SHADOW_KEYS);
+                    self.descend_color(path, value);
+                }
+            },
+            "background_gradient" => self.gradient(span, path, value),
+            "tilt" => self.map_keys(path, value, TILT_KEYS),
             "position" => self.position(span, path, value),
             "overflow" => self.enum_value(span, path, value, OVERFLOWS, false),
             "cursor" => self.enum_value(span, path, value, CURSOR_ROLES, false),
@@ -814,11 +853,60 @@ impl<'a> Check<'a> {
                     match value {
                         Node::Str(_) => self.enum_value(*span, &child, value, SPRINGS, false),
                         Node::Map(_) => self.map_keys(&child, value, SPRING_KEYS),
-                        Node::Opaque => {}
+                        Node::List(_) | Node::Opaque => {}
                     }
                 }
             }
-            Node::Opaque => {}
+            Node::List(_) | Node::Opaque => {}
+        }
+    }
+
+    /// A gradient map: its keys, its `kind`, its `center`, each stop.
+    fn gradient(&mut self, _span: Span, path: &str, node: &Node) {
+        let Some(entries) = node.as_map() else {
+            return;
+        };
+        for (key, span, value) in entries {
+            let child = format!("{path}.{key}");
+            match *key {
+                "kind" => self.enum_value(*span, &child, value, GRADIENT_KINDS, false),
+                "center" => self.map_keys(&child, value, ANCHOR_OFFSET_KEYS),
+                "stops" => {
+                    if let Node::List(stops) = value {
+                        for (i, stop) in stops.iter().enumerate() {
+                            let at = format!("{child}[{i}]");
+                            self.map_keys(&at, stop, GRADIENT_STOP_KEYS);
+                            self.descend_color(&at, stop);
+                        }
+                    }
+                }
+                "angle" | "spin" => {}
+                _ => self.key(*span, child, key, GRADIENT_KEYS),
+            }
+        }
+    }
+
+    /// A `cycle:` map: `period`, and a peak of opacity and transform.
+    fn cycle(&mut self, path: &str, node: &Node) {
+        let Some(entries) = node.as_map() else {
+            return;
+        };
+        for (key, span, value) in entries {
+            let child = format!("{path}.{key}");
+            match *key {
+                "period" => {}
+                "to" => {
+                    self.map_keys(&child, value, CYCLE_PEAK_KEYS);
+                    if let Some(peak) = value.as_map() {
+                        for (k, _, v) in peak {
+                            if *k == "transform" {
+                                self.map_keys(&format!("{child}.{k}"), v, TRANSFORM_KEYS);
+                            }
+                        }
+                    }
+                }
+                _ => self.key(*span, child, key, CYCLE_KEYS),
+            }
         }
     }
 
@@ -911,6 +999,9 @@ impl<'a> Check<'a> {
             // Root properties with a closed vocabulary of their own.
             // `Presence { mode }` and every `Portal` string are already
             // hard errors in the builder, so they are not repeated here.
+            if self.widget == "flex" && *key == "cycle" {
+                self.cycle(key, value);
+            }
             if self.widget == "portal" && *key == "anchor_offset" {
                 self.map_keys(key, value, ANCHOR_OFFSET_KEYS);
             }
@@ -1065,7 +1156,7 @@ fn walk_expression(expr: &Expression, f: &mut impl FnMut(&crate::parser::Widget)
 fn walk_literal(literal: &Literal, f: &mut impl FnMut(&crate::parser::Widget)) {
     match literal {
         Literal::Map(map) => {
-            for (_, value) in &map.properties {
+            for value in map.values() {
                 walk_expression(value, f);
             }
         }

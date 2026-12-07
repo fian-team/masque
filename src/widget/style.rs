@@ -79,6 +79,9 @@ pub struct FlexStyle {
     pub border: Border,
     pub corners: Corners,
     pub background_color: Option<Color>,
+    /// A gradient painted over `background_color` and under any
+    /// `background_image` (see [`Gradient`]).
+    pub background_gradient: Option<Gradient>,
     pub background_image: Option<String>,
     pub text_size: Option<f32>,
     pub text_color: Option<Color>,
@@ -119,11 +122,15 @@ pub struct FlexStyle {
     /// no-op. Renders after the background fill and before children so
     /// it sits beneath descendant content (matches CSS `box-shadow: inset`).
     pub inner_glow: Option<InnerGlow>,
-    /// Paint-time drop shadow cast by the border box onto the canvas
-    /// beneath it (CSS outer `box-shadow`). `None` is a no-op. Renders
-    /// before the background fill so the panel sits on top of its own
-    /// shadow.
-    pub shadow: Option<Shadow>,
+    /// Paint-time drop shadows cast by the border box onto the canvas
+    /// beneath it (CSS outer `box-shadow`), as many layers as CSS allows:
+    /// a tight contact shadow, an ambient haze and a long soft drop are
+    /// three, and no one of them can stand in for the others. The first
+    /// listed is on top, as in CSS. Empty is a no-op. Renders before the
+    /// background fill so the panel sits on top of its own shadows.
+    pub shadows: Vec<Shadow>,
+    /// Tip toward the pointer while hovered (see [`Tilt`]). Paint only.
+    pub tilt: Option<Tilt>,
     /// Spring-driven transitions declared for specific style properties.
     /// Empty by default — properties snap to new values unless opted in.
     pub transitions: TransitionSet,
@@ -162,23 +169,37 @@ pub enum StaggerOrder {
     Reverse,
 }
 
-/// A single-knob backdrop filter. Currently exposes Gaussian blur only;
-/// future variants (saturate, brightness) can extend this type without
-/// a breaking change to call sites that just read `.blur`.
+/// What a panel does to the canvas behind it: a Gaussian blur, then a
+/// saturation (CSS `backdrop-filter: blur(14px) saturate(130%)`).
 ///
 /// Sigma is in unscaled pixels — Skia's symmetric kernel sigma. Values
 /// of 8–16 read as "frosted glass" over typical UI imagery; values
 /// above ~32 collapse to a near-uniform tint and aren't worth the cost.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+///
+/// `saturate` is a factor: `1` leaves the colour alone, `1.3` is CSS's
+/// `saturate(130%)`, `0` is greyscale. Blurring averages colours toward
+/// grey, so glass that only blurs reads duller than what is behind it; a
+/// little saturation gives the colour back.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackdropFilter {
     pub blur: f32,
+    pub saturate: f32,
+}
+
+impl Default for BackdropFilter {
+    fn default() -> Self {
+        Self {
+            blur: 0.0,
+            saturate: 1.0,
+        }
+    }
 }
 
 impl BackdropFilter {
     /// True when the filter would do anything useful — call sites use
-    /// this to skip the (expensive) save-layer for zero-sigma filters.
+    /// this to skip the (expensive) save-layer for a no-op filter.
     pub fn is_active(&self) -> bool {
-        self.blur > 0.0
+        self.blur > 0.0 || self.saturate != 1.0
     }
 }
 
@@ -228,6 +249,17 @@ pub struct Transform {
     pub scale_y: f32,
     /// Rotation in degrees. Positive rotates clockwise (Skia convention).
     pub rotate: f32,
+    /// Rotation about the horizontal axis through the pivot, in degrees,
+    /// as CSS `rotateX`: positive tips the top edge away from the viewer.
+    pub rotate_x: f32,
+    /// Rotation about the vertical axis through the pivot, in degrees, as
+    /// CSS `rotateY`: positive tips the right edge away from the viewer.
+    pub rotate_y: f32,
+    /// How far the viewer stands from the plane, in logical pixels (CSS
+    /// `perspective()`); what makes `rotate_x` / `rotate_y` foreshorten
+    /// rather than merely squash. `0` is no perspective. Not sprung: a
+    /// change snaps.
+    pub perspective: f32,
 }
 
 /// Where a [`Transform`] pivots, as fractions of the widget's own laid-out
@@ -290,8 +322,13 @@ impl Transform {
         scale_x: 1.0,
         scale_y: 1.0,
         rotate: 0.0,
+        rotate_x: 0.0,
+        rotate_y: 0.0,
+        perspective: 0.0,
     };
 
+    /// Whether this transform moves nothing. A perspective with no
+    /// rotation out of the plane changes nothing either.
     pub fn is_identity(&self) -> bool {
         self.translate_x == 0.0
             && self.translate_y == 0.0
@@ -300,6 +337,35 @@ impl Transform {
             && self.scale_x == 1.0
             && self.scale_y == 1.0
             && self.rotate == 0.0
+            && !self.is_3d()
+    }
+
+    /// Whether it turns the plane out of the screen, which a 2D matrix
+    /// cannot say.
+    pub fn is_3d(&self) -> bool {
+        self.rotate_x != 0.0 || self.rotate_y != 0.0
+    }
+
+    /// The transform `t` of the way from `self` to `other`, component by
+    /// component. The perspective is `other`'s once it is past halfway,
+    /// as a value that cannot be blended must be somewhere.
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            translate_x: mix(self.translate_x, other.translate_x),
+            translate_y: mix(self.translate_y, other.translate_y),
+            translate_x_percent: mix(self.translate_x_percent, other.translate_x_percent),
+            translate_y_percent: mix(self.translate_y_percent, other.translate_y_percent),
+            scale_x: mix(self.scale_x, other.scale_x),
+            scale_y: mix(self.scale_y, other.scale_y),
+            rotate: mix(self.rotate, other.rotate),
+            rotate_x: mix(self.rotate_x, other.rotate_x),
+            rotate_y: mix(self.rotate_y, other.rotate_y),
+            perspective: match t < 0.5 {
+                true => self.perspective,
+                false => other.perspective,
+            },
+        }
     }
 
     /// The same transform with its percentages folded into the pixel
@@ -333,6 +399,7 @@ impl Default for FlexStyle {
             border: Border::identity(),
             corners: Corners::identity(),
             background_color: None,
+            background_gradient: None,
             background_image: None,
             text_size: None,
             text_color: None,
@@ -344,7 +411,8 @@ impl Default for FlexStyle {
             transform_origin: TransformOrigin::CENTER,
             backdrop_filter: None,
             inner_glow: None,
-            shadow: None,
+            shadows: Vec::new(),
+            tilt: None,
             transitions: TransitionSet::default(),
             stagger: None,
         }
@@ -435,7 +503,9 @@ impl FlexStyle {
             && self.transform_origin == other.transform_origin
             && self.backdrop_filter == other.backdrop_filter
             && self.inner_glow == other.inner_glow
-            && self.shadow == other.shadow
+            && self.shadows == other.shadows
+            && self.background_gradient == other.background_gradient
+            && self.tilt == other.tilt
     }
 
     /// Returns the size along the given axis.
@@ -636,6 +706,10 @@ pub struct TextOutline {
     pub width: f32,
 }
 
+/// One OpenType feature setting: a four-letter tag and its value, `1` on
+/// and `0` off (a few features, such as `salt`, take an index).
+pub type FontFeature = (String, i32);
+
 #[derive(Debug, Clone)]
 pub struct TextStyle {
     pub size: f32,
@@ -662,6 +736,12 @@ pub struct TextStyle {
     /// Extra tracking between glyphs, logical px (CSS `letter-spacing`).
     /// 0 = the font's natural fit. Scales with DPI alongside the font size.
     pub letter_spacing: f32,
+    /// OpenType features this text turns on or off (`lnum`, `tnum`,
+    /// `ss01`…), as tag and value, over the runtime's default features
+    /// ([`crate::runtime::config::RuntimeConfig::with_default_font_features`]):
+    /// a tag named here replaces the default's value for it. Empty adds
+    /// nothing to the defaults.
+    pub font_features: Vec<FontFeature>,
     /// The spring `color` travels on when it changes — a new value from
     /// the document, or the widget entering or leaving its `hover_style`.
     /// `None` snaps. Colour is the one text property that animates: it
@@ -704,6 +784,10 @@ impl TextStyle {
 
     pub fn get_letter_spacing(&self) -> f32 {
         self.letter_spacing
+    }
+
+    pub fn get_font_features(&self) -> &[FontFeature] {
+        &self.font_features
     }
 
     pub fn with_color(mut self, color: Color) -> Self {
@@ -801,6 +885,7 @@ impl Default for TextStyle {
             outline: None,
             shadows: Vec::new(),
             letter_spacing: 0.0,
+            font_features: Vec::new(),
             color_transition: None,
         }
     }
@@ -1033,6 +1118,12 @@ pub struct Border {
     pub right: BorderSide,
     pub bottom: BorderSide,
     pub left: BorderSide,
+    /// A gradient the whole edge is painted in, in place of every side's
+    /// colour (`border: { width: 1, gradient: { kind: "conic", … } }`).
+    /// The sides keep their widths and styles; the gradient is laid over
+    /// the border box, so a conic one turns light along the edge the way a
+    /// lit surface catches it. `None` paints each side in its own colour.
+    pub gradient: Option<Gradient>,
 }
 
 impl Border {
@@ -1042,6 +1133,7 @@ impl Border {
             right: BorderSide::identity(),
             bottom: BorderSide::identity(),
             left: BorderSide::identity(),
+            gradient: None,
         }
     }
 
@@ -1051,6 +1143,7 @@ impl Border {
             right,
             bottom,
             left,
+            gradient: None,
         }
     }
 
@@ -1332,9 +1425,156 @@ pub struct Shadow {
 }
 
 impl Shadow {
+    /// Whether this shadow draws anything. A negative spread alone (no
+    /// blur, no offset) is a silhouette smaller than the box, hidden
+    /// entirely under it, so only a positive one counts as geometry here.
     pub fn is_active(&self) -> bool {
         self.color.a > 0
             && (self.blur > 0.0 || self.offset_x != 0.0 || self.offset_y != 0.0 || self.spread > 0.0)
+    }
+
+    /// The same shadow with no colour: where a layer that exists at one
+    /// end of a transition and not the other fades from or to, so the
+    /// geometry holds still while the ink comes and goes.
+    pub fn cleared(&self) -> Self {
+        Self {
+            color: Color::new(self.color.r, self.color.g, self.color.b, 0),
+            ..*self
+        }
+    }
+}
+
+/// A gradient fill: a background (`background_gradient:`) or an edge
+/// (`border: { gradient: … }`). CSS's three kinds, in CSS's conventions,
+/// because those are the ones an author already holds in their head:
+///
+/// - **Linear** runs along `angle` degrees, `0` pointing up and `90` to the
+///   right (`linear-gradient(135deg, …)` is `angle: 135`). The line passes
+///   through the box's centre and is as long as the box's extent along it,
+///   so the first stop sits on one corner and the last on the opposite one.
+/// - **Radial** is an ellipse centred at `center` whose radii reach the
+///   box's nearest sides (CSS `closest-side`): a glow that thins to nothing
+///   exactly at the box's edge, with no ring.
+/// - **Conic** sweeps clockwise round `center` starting at `angle` degrees,
+///   `0` pointing up (`conic-gradient(from 290deg, …)` is `angle: 290`;
+///   CSS's word is reserved here, and `angle` is the linear kind's too).
+///   `spin` turns it: seconds per full turn, `0` for still. A turning edge
+///   is the light travelling round a surface, which is a property of the
+///   paint rather than of anything a transition could reach.
+///
+/// Stops are positions from `0` to `1` along the gradient (for a conic
+/// one, a fraction of the turn), in order. Fewer than two stops draws
+/// nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    pub kind: GradientKind,
+    pub stops: Vec<GradientStop>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientKind {
+    Linear {
+        angle: f32,
+    },
+    Radial {
+        center_x: f32,
+        center_y: f32,
+    },
+    Conic {
+        from: f32,
+        center_x: f32,
+        center_y: f32,
+        /// Seconds per full clockwise turn; `0` holds still.
+        spin: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientStop {
+    pub at: f32,
+    pub color: Color,
+}
+
+impl Gradient {
+    /// Whether this gradient moves on its own, so the widget wearing it
+    /// must be painted every frame.
+    pub fn is_perpetual(&self) -> bool {
+        matches!(self.kind, GradientKind::Conic { spin, .. } if spin != 0.0)
+    }
+
+    /// The gradient as it stands `clock` seconds after its widget was
+    /// built: a spinning conic one turned by its share of a turn, and
+    /// every other gradient as written. Paint reads this.
+    pub fn at_time(&self, clock: f32) -> Self {
+        match self.kind {
+            GradientKind::Conic {
+                from,
+                center_x,
+                center_y,
+                spin,
+            } if spin != 0.0 => Self {
+                kind: GradientKind::Conic {
+                    from: (from + 360.0 * clock / spin).rem_euclid(360.0),
+                    center_x,
+                    center_y,
+                    spin,
+                },
+                stops: self.stops.clone(),
+            },
+            _ => self.clone(),
+        }
+    }
+}
+
+/// A box that tips toward the pointer while it is hovered: rotated about
+/// its horizontal and vertical axes by up to `angle` degrees at its edges,
+/// seen through `perspective` pixels, the side under the pointer pressed
+/// away from the viewer. The rotation follows the pointer on a spring (the
+/// `tilt` entry of `transition:`, or a soft default) and eases back to
+/// level when the pointer leaves.
+///
+/// Paint only, like `transform`: layout and hit-testing see the level box.
+/// At the few degrees a tilt is written in, the difference is under a
+/// pixel at the box's edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tilt {
+    pub angle: f32,
+    pub perspective: f32,
+}
+
+impl Tilt {
+    /// CSS's `perspective(1000px)`, what a tilt is seen through unless it
+    /// says otherwise.
+    pub const DEFAULT_PERSPECTIVE: f32 = 1000.0;
+}
+
+/// A widget that breathes: its opacity and transform swing from the
+/// declared style to `to` and back, once every `period` seconds, for as
+/// long as it stands (`cycle: { period: 12, to: { opacity: 0.7,
+/// transform: { scale: 1.05 } } }`, CSS's `animation: breathe 12s
+/// ease-in-out infinite` with the peak at its middle).
+///
+/// The swing is a cosine — slow at both ends, quickest between — so it
+/// never visibly turns round. It starts at the declared style, so a widget
+/// that mounts mid-screen does not jump. Paint only: opacity and transform
+/// are the two properties nothing else is measured against.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cycle {
+    pub period: f32,
+    /// The opacity at the peak, or `None` to leave opacity alone.
+    pub opacity: Option<f32>,
+    /// The transform at the peak, or `None` to leave the transform alone.
+    pub transform: Option<Transform>,
+}
+
+impl Cycle {
+    /// How far toward `to` the widget stands `clock` seconds in: `0` at
+    /// the declared style, `1` at the peak.
+    pub fn weight(&self, clock: f32) -> f32 {
+        if self.period <= 0.0 {
+            return 0.0;
+        }
+        (1.0 - (std::f32::consts::TAU * clock / self.period).cos()) / 2.0
     }
 }
 
@@ -1364,6 +1604,9 @@ impl Color {
 pub enum FontWeight {
     #[default]
     Normal,
+    /// 500: a label that has to hold its own beside body text without
+    /// reading as a heading (CSS `font-weight: 500`).
+    Medium,
     SemiBold,
     Bold,
     Light,

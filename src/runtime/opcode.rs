@@ -149,6 +149,10 @@ pub enum OpCode {
     /// Spread-append: pop top-of-stack value. If it is an Array, extend the
     /// collector with its elements; otherwise push it as a single element.
     SpreadForExpr,
+    /// Map spread: pop a map and merge its entries over the map beneath
+    /// it, the popped map's winning. Anything else is an error: a spread
+    /// of a non-map in a map literal is a mistake, not a no-op.
+    MergeMap,
 }
 
 // ---------------------------------------------------------------------------

@@ -5,12 +5,8 @@ use crate::widget::event::EventContext;
 use crate::widget::{LayoutContext, WidgetRef};
 
 use skia_safe::{
-    font_style::{Slant, Weight, Width},
-    textlayout::{
-        FontCollection, ParagraphBuilder, ParagraphStyle, TextAlign as SkiaTextAlign,
-        TextStyle as SkiaTextStyle,
-    },
-    FontMgr, FontStyle, Paint,
+    textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextStyle as SkiaTextStyle},
+    FontMgr, Paint,
 };
 
 use super::animation::ColorSprings;
@@ -18,6 +14,7 @@ use super::event::*;
 use super::point::*;
 use super::rect::*;
 use super::style::*;
+use super::text_layout;
 use super::{TickResult, UpdateResult, Widget};
 
 struct TextLayoutCache {
@@ -128,44 +125,19 @@ impl TextWidget {
         TEXT_LAYOUT_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
 
-            cache
-                .paragraph_style
-                .set_text_align(match self.style.get_align() {
-                    TextAlign::Left => SkiaTextAlign::Left,
-                    TextAlign::Center => SkiaTextAlign::Center,
-                    TextAlign::Right => SkiaTextAlign::Right,
-                });
-
             let c = self.style.get_color();
             let mut paint = Paint::default();
             paint.set_color(skia_safe::Color::from_argb(c.a, c.r, c.g, c.b));
             cache.skia_text_style.set_foreground_paint(&paint);
-            cache.skia_text_style.set_font_size(self.style.get_size());
-            cache
-                .skia_text_style
-                .set_letter_spacing(self.style.get_letter_spacing());
-            cache.skia_text_style.set_font_style(FontStyle::new(
-                match self.style.get_weight() {
-                    FontWeight::Normal => Weight::NORMAL,
-                    FontWeight::SemiBold => Weight::SEMI_BOLD,
-                    FontWeight::Bold => Weight::BOLD,
-                    FontWeight::Light => Weight::LIGHT,
-                },
-                Width::NORMAL,
-                Slant::Upright,
-            ));
-
-            if let Some(ref family) = self.style.font {
-                cache.skia_text_style.set_font_families(&[family.as_str()]);
-            } else if let Some(default) = ctx.default_font {
-                cache.skia_text_style.set_font_families(&[default]);
-            } else {
-                // See `text_layout::configure_geometry`: an empty slice
-                // aborts under skia-safe 0.91's slice preconditions; a
-                // single unresolvable name resets the reused style and
-                // falls back to the collection's default font manager.
-                cache.skia_text_style.set_font_families(&[""]);
-            }
+            // Geometry is the measurement path's, so the two cannot drift.
+            let cache = &mut *cache;
+            text_layout::configure_geometry(
+                &mut cache.skia_text_style,
+                &mut cache.paragraph_style,
+                &self.style,
+                self.style.get_size(),
+                ctx.text_defaults(),
+            );
 
             let font_collection = ctx.font_collection.unwrap_or(&cache.font_collection);
 

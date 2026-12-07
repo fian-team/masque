@@ -725,6 +725,74 @@ let main = fn () {
     assert_eq!(run(source), Value::String("Alice".to_string()));
 }
 
+// A map spreads a map into itself; entries apply in source order and a
+// later one wins, so a key written after a spread overrides it and one
+// written before is overridden. A style fragment shared by many widgets is
+// what this is for.
+#[test]
+fn map_spread_written_keys_after_override() {
+    let source = r#"
+let glass = { fill: 1, edge: 2, radius: 3 };
+let main = fn () {
+    let card = { ...glass, radius: 14, width: 440 };
+    return [card.fill, card.edge, card.radius, card.width];
+};
+"#;
+    assert_eq!(
+        run(source),
+        Value::Array(vec![
+            Value::Integer(1),
+            Value::Integer(2),
+            Value::Integer(14),
+            Value::Integer(440),
+        ].into())
+    );
+}
+
+#[test]
+fn map_spread_keys_before_are_overridden_and_later_spreads_win() {
+    let source = r#"
+let a = { x: 1, y: 1 };
+let b = { y: 2 };
+let main = fn () {
+    let m = { x: 0, ...a, ...b, z: 3 };
+    return [m.x, m.y, m.z];
+};
+"#;
+    assert_eq!(
+        run(source),
+        Value::Array(vec![Value::Integer(1), Value::Integer(2), Value::Integer(3)].into())
+    );
+}
+
+#[test]
+fn map_spread_leaves_the_base_untouched() {
+    let source = r#"
+let base = { x: 1 };
+let main = fn () {
+    let m = { ...base, x: 2 };
+    return [base.x, m.x];
+};
+"#;
+    assert_eq!(
+        run(source),
+        Value::Array(vec![Value::Integer(1), Value::Integer(2)].into())
+    );
+}
+
+#[test]
+fn map_spread_of_a_non_map_is_refused() {
+    let source = r#"
+let main = fn () {
+    let m = { ...[1, 2], x: 2 };
+    return m.x;
+};
+"#;
+    let mut runtime = masque::runtime::Runtime::from_source(source, None).expect("from_source");
+    let module = runtime.get_module().expect("module").clone();
+    assert!(runtime.execute_module(&module).is_err());
+}
+
 #[test]
 fn array_literal() {
     assert_eq!(

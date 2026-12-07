@@ -11,7 +11,10 @@ use crate::widget::{
     canvas_widget::Painter,
     flex_widget::FlexWidget,
     image::ImageCache,
-    style::{Border, BorderSide, BorderStyle, CornerShape, Corners, InnerGlow, Shadow},
+    style::{
+        BackdropFilter, Border, BorderSide, BorderStyle, CornerShape, Corners, Gradient,
+        GradientKind, InnerGlow, Shadow,
+    },
     RenderContext, Surface, WidgetRef, UI,
 };
 
@@ -24,6 +27,7 @@ pub struct SkiaEnv {
     pub text_style: TextStyle,
     pub dpi_scale: f32,
     pub default_font: Option<String>,
+    pub default_font_features: Vec<crate::widget::style::FontFeature>,
     /// Surface snapshots stashed on each `push_effects` that opens an
     /// offscreen alpha layer. `push_backdrop_blur` consults this stack
     /// so that frosted-glass panels nested inside an animating subtree
@@ -59,6 +63,7 @@ impl SkiaEnv {
             text_style,
             dpi_scale,
             default_font: None,
+            default_font_features: Vec::new(),
             backdrop_snapshots: Vec::new(),
         }
     }
@@ -187,7 +192,10 @@ impl SkiaEnv {
             &mut self.paragraph_style,
             style,
             style.get_size(),
-            self.default_font.as_deref(),
+            crate::widget::text_layout::TextDefaults {
+                font: self.default_font.as_deref(),
+                features: &self.default_font_features,
+            },
         );
     }
 
@@ -414,6 +422,136 @@ impl SkiaEnv {
     }
 }
 
+/// CSS's `perspective(d) rotateX(rx) rotateY(ry)` as one 4×4, angles in
+/// degrees, for a canvas already translated to the pivot. `distance` `0`
+/// is no perspective (an orthographic turn, which only squashes).
+///
+/// Column vectors, y down, z toward the viewer: `rotateX` positive takes
+/// the top edge (negative y) to negative z, away from the viewer, and
+/// `rotateY` positive takes the right edge there; the perspective row then
+/// divides by `1 - z / d`, shrinking whatever went away.
+fn css_turn_out_of_plane(rotate_x: f32, rotate_y: f32, distance: f32) -> skia_safe::M44 {
+    let (sx, cx) = rotate_x.to_radians().sin_cos();
+    let (sy, cy) = rotate_y.to_radians().sin_cos();
+    // Rx · Ry, written out.
+    let r = [
+        [cy, 0.0, sy],
+        [sx * sy, cx, -sx * cy],
+        [-cx * sy, sx, cx * cy],
+    ];
+    let p = match distance > 0.0 {
+        true => -1.0 / distance,
+        false => 0.0,
+    };
+    // The perspective row is (0, 0, p, 1): its product with Rx·Ry is p
+    // times Rx·Ry's z row.
+    skia_safe::M44::row_major(&[
+        r[0][0], r[0][1], r[0][2], 0.0, //
+        r[1][0], r[1][1], r[1][2], 0.0, //
+        r[2][0], r[2][1], r[2][2], 0.0, //
+        p * r[2][0], p * r[2][1], p * r[2][2], 1.0,
+    ])
+}
+
+/// The image filter a backdrop runs: the blur, then the saturation, each
+/// only when it does something. `None` is a filter that does nothing.
+fn backdrop_image_filter(sigma: f32, saturate: f32) -> Option<skia_safe::ImageFilter> {
+    let blur = match sigma > 0.0 {
+        true => {
+            skia_safe::image_filters::blur((sigma, sigma), skia_safe::TileMode::Clamp, None, None)
+        }
+        false => None,
+    };
+    if saturate == 1.0 {
+        return blur;
+    }
+    let mut matrix = skia_safe::ColorMatrix::default();
+    matrix.set_saturation(saturate);
+    let tint = skia_safe::color_filters::matrix(&matrix, None);
+    skia_safe::image_filters::color_filter(tint, blur, None)
+}
+
+/// A gradient as a Skia shader over the device-space box `(x, y, w, h)`,
+/// keeping CSS's conventions ([`Gradient`]): a linear angle and a conic
+/// `from` measured clockwise from straight up, a radial ellipse reaching
+/// the nearest sides. `None` when there is nothing to draw.
+fn gradient_shader(
+    gradient: &Gradient,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> Option<skia_safe::Shader> {
+    if gradient.stops.len() < 2 || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let colors: Vec<Color> = gradient
+        .stops
+        .iter()
+        .map(|s| Color::from_argb(s.color.a, s.color.r, s.color.g, s.color.b))
+        .collect();
+    let positions: Vec<f32> = gradient.stops.iter().map(|s| s.at).collect();
+    let clamp = skia_safe::TileMode::Clamp;
+    match gradient.kind {
+        GradientKind::Linear { angle } => {
+            let (s, c) = angle.to_radians().sin_cos();
+            // CSS's gradient line: through the centre, long enough that the
+            // corners on either end sit exactly on it.
+            let half = (w * s.abs() + h * c.abs()) / 2.0;
+            let (mx, my) = (x + w / 2.0, y + h / 2.0);
+            let (dx, dy) = (s * half, -c * half);
+            skia_safe::gradient_shader::linear(
+                ((mx - dx, my - dy), (mx + dx, my + dy)),
+                colors.as_slice(),
+                positions.as_slice(),
+                clamp,
+                None,
+                None,
+            )
+        }
+        GradientKind::Radial { center_x, center_y } => {
+            let cx = x + w * center_x;
+            let cy = y + h * center_y;
+            let rx = (w * center_x).min(w * (1.0 - center_x));
+            let ry = (h * center_y).min(h * (1.0 - center_y));
+            if rx <= 0.0 || ry <= 0.0 {
+                return None;
+            }
+            // A unit circle stretched to the ellipse.
+            let local = skia_safe::Matrix::scale_translate((rx, ry), (cx, cy));
+            skia_safe::gradient_shader::radial(
+                (0.0, 0.0),
+                1.0,
+                colors.as_slice(),
+                positions.as_slice(),
+                clamp,
+                None,
+                &local,
+            )
+        }
+        GradientKind::Conic {
+            from,
+            center_x,
+            center_y,
+            ..
+        } => {
+            let cx = x + w * center_x;
+            let cy = y + h * center_y;
+            // Skia sweeps from three o'clock; CSS from twelve.
+            let local = skia_safe::Matrix::rotate_deg_pivot(from - 90.0, (cx, cy));
+            skia_safe::gradient_shader::sweep(
+                (cx, cy),
+                colors.as_slice(),
+                positions.as_slice(),
+                clamp,
+                None,
+                None,
+                &local,
+            )
+        }
+    }
+}
+
 impl RenderContext for SkiaEnv {
     fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: &crate::widget::style::Color) {
         let sx = self.scale_coord(x);
@@ -458,6 +596,38 @@ impl RenderContext for SkiaEnv {
         }
     }
 
+    fn fill_gradient(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corners: &Corners,
+        gradient: &Gradient,
+    ) {
+        let sx = self.scale_coord(x);
+        let sy = self.scale_coord(y);
+        let sw = self.scale_dim(w);
+        let sh = self.scale_dim(h);
+        let Some(shader) = gradient_shader(gradient, sx, sy, sw, sh) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_style(PaintStyle::Fill);
+        paint.set_shader(shader);
+        let rect = Rect::new(sx, sy, sx + sw, sy + sh);
+        if corners.is_all_sharp() {
+            self.surface.canvas().draw_rect(rect, &paint);
+        } else if corners.is_pure_round() {
+            let rrect = self.make_scaled_rrect(rect, corners);
+            self.surface.canvas().draw_rrect(rrect, &paint);
+        } else {
+            let path = self.build_corners_path(sx, sy, sw, sh, corners);
+            self.surface.canvas().draw_path(&path, &paint);
+        }
+    }
+
     fn draw_border(&mut self, border: &Border, x: f32, y: f32, w: f32, h: f32, corners: &Corners) {
         let has_border = border.top.width > 0.0
             || border.right.width > 0.0
@@ -471,6 +641,38 @@ impl RenderContext for SkiaEnv {
         let sy = self.scale_coord(y);
         let sw = self.scale_dim(w);
         let sh = self.scale_dim(h);
+
+        // A gradient edge is one even ring at the top side's width, its
+        // paint the gradient laid over the whole border box.
+        if let Some(gradient) = border.gradient.as_ref() {
+            let Some(shader) = gradient_shader(gradient, sx, sy, sw, sh) else {
+                return;
+            };
+            let stroke = self.scale_stroke(border.top.width);
+            let half = stroke / 2.0;
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true);
+            paint.set_style(PaintStyle::Stroke);
+            paint.set_stroke_width(stroke);
+            paint.set_shader(shader);
+            let inset = Rect::new(sx + half, sy + half, sx + sw - half, sy + sh - half);
+            if corners.is_all_sharp() {
+                self.surface.canvas().draw_rect(inset, &paint);
+            } else if corners.is_pure_round() {
+                let rrect = self.make_scaled_rrect(inset, corners);
+                self.surface.canvas().draw_rrect(rrect, &paint);
+            } else {
+                let path = self.build_corners_path(
+                    sx + half,
+                    sy + half,
+                    sw - stroke,
+                    sh - stroke,
+                    corners,
+                );
+                self.surface.canvas().draw_path(&path, &paint);
+            }
+            return;
+        }
 
         if corners.is_all_sharp() {
             self.draw_border_sides(border, sx, sy, sw, sh);
@@ -751,6 +953,15 @@ impl RenderContext for SkiaEnv {
                 canvas.translate((tx, ty));
             }
             canvas.translate((spx, spy));
+            if transform.is_3d() {
+                // Out of the plane: CSS's `perspective(d) rotateX rotateY`
+                // about the pivot. The canvas is in device pixels here, so
+                // the viewing distance is too.
+                let distance = self.scale_dim(transform.perspective);
+                let m = css_turn_out_of_plane(transform.rotate_x, transform.rotate_y, distance);
+                self.surface.canvas().concat_44(&m);
+            }
+            let canvas = self.surface.canvas();
             if transform.rotate != 0.0 {
                 canvas.rotate(transform.rotate, None);
             }
@@ -773,13 +984,14 @@ impl RenderContext for SkiaEnv {
         w: f32,
         h: f32,
         corners: &Corners,
-        sigma: f32,
+        filter: &BackdropFilter,
     ) {
         let sx = self.scale_coord(x);
         let sy = self.scale_coord(y);
         let sw = self.scale_dim(w);
         let sh = self.scale_dim(h);
-        let s_sigma = self.scale_dim(sigma);
+        let s_sigma = self.scale_dim(filter.blur);
+        let backdrop = backdrop_image_filter(s_sigma, filter.saturate);
         let rect = skia_safe::Rect::from_xywh(sx, sy, sw, sh);
 
         // Build the clip shape before taking the canvas borrow — both
@@ -825,15 +1037,8 @@ impl RenderContext for SkiaEnv {
             let (device_rect, _) = device_matrix.map_rect(rect);
             let mut paint = Paint::default();
             paint.set_anti_alias(true);
-            if s_sigma > 0.0 {
-                if let Some(blur) = skia_safe::image_filters::blur(
-                    (s_sigma, s_sigma),
-                    skia_safe::TileMode::Clamp,
-                    None,
-                    None,
-                ) {
-                    paint.set_image_filter(blur);
-                }
+            if let Some(f) = backdrop.clone() {
+                paint.set_image_filter(f);
             }
             canvas.draw_image_rect(
                 &image,
@@ -844,12 +1049,7 @@ impl RenderContext for SkiaEnv {
             // Match the push count so the paired pop stays balanced
             // (one restore for this save, one for the outer clip).
             canvas.save();
-        } else if let Some(filter) = skia_safe::image_filters::blur(
-            (s_sigma, s_sigma),
-            skia_safe::TileMode::Clamp,
-            None,
-            None,
-        ) {
+        } else if let Some(filter) = backdrop {
             let rec = skia_safe::canvas::SaveLayerRec::default()
                 .bounds(&rect)
                 .backdrop(&filter);
@@ -957,8 +1157,13 @@ impl RenderContext for SkiaEnv {
         if !shadow.is_active() {
             return;
         }
-        // The spread grows the silhouette on every side, corners with it.
-        let spread = shadow.spread.max(0.0);
+        // The spread grows the silhouette on every side, corners with it;
+        // a negative one shrinks it, which is how a long drop stays inside
+        // the box's width. A spread that swallows the box leaves nothing.
+        let spread = shadow.spread;
+        if w + spread * 2.0 <= 0.0 || h + spread * 2.0 <= 0.0 {
+            return;
+        }
         let corners = &corners.grown(spread);
         let sx = self.scale_coord(x + shadow.offset_x - spread);
         let sy = self.scale_coord(y + shadow.offset_y - spread);
@@ -1040,6 +1245,10 @@ impl Surface for SkiaEnv {
         } else {
             None
         };
+        let saved_default_features = std::mem::replace(
+            &mut self.default_font_features,
+            ui.default_font_features.clone(),
+        );
 
         // Phase 2.5 M0: clear per-frame portal_layers; the
         // main render walk repopulates them. Pass B walks
@@ -1148,6 +1357,7 @@ impl Surface for SkiaEnv {
             self.font_collection = old;
         }
         self.default_font = saved_default_font;
+        self.default_font_features = saved_default_features;
     }
 }
 

@@ -29,7 +29,7 @@ use skia_safe::{
     FontMgr, FontStyle, Point,
 };
 
-use crate::widget::style::{FontWeight, TextAlign, TextStyle};
+use crate::widget::style::{FontFeature, FontWeight, TextAlign, TextStyle};
 
 thread_local! {
     /// Fallback font collection for measurement when no caller-supplied one is
@@ -64,10 +64,33 @@ pub struct CaretRect {
     pub height: f32,
 }
 
+/// What text without its own say falls back to: the runtime's default
+/// family and its default OpenType features. Carried from the runtime
+/// through [`LayoutContext`](super::LayoutContext) and the Skia
+/// environment to every place a paragraph is built, so measure and paint
+/// agree.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TextDefaults<'a> {
+    pub font: Option<&'a str>,
+    pub features: &'a [FontFeature],
+}
+
+/// The features a run is shaped with: the defaults, then the style's own,
+/// a tag the style names replacing the default's value for it.
+fn merged_features<'a>(
+    defaults: &'a [FontFeature],
+    own: &'a [FontFeature],
+) -> impl Iterator<Item = &'a FontFeature> {
+    defaults
+        .iter()
+        .filter(move |(tag, _)| !own.iter().any(|(t, _)| t == tag))
+        .chain(own.iter())
+}
+
 /// Map a Masque [`TextStyle`] onto a Skia paragraph + text style — the
 /// geometry-affecting fields only (family, size, weight, alignment). Paint
 /// (color / outline) is the caller's concern, so this is safe to share between
-/// the measurement path (no paint) and `skia.rs`'s `apply_text_style` (which
+/// the measurement path (no paint), the text widget, and `skia.rs`'s `apply_text_style` (which
 /// layers paint on afterwards). `font_size` is passed in already in the
 /// caller's target space — logical here, DPI-scaled from `skia.rs`.
 pub fn configure_geometry(
@@ -75,7 +98,7 @@ pub fn configure_geometry(
     paragraph_style: &mut ParagraphStyle,
     style: &TextStyle,
     font_size: f32,
-    default_font: Option<&str>,
+    defaults: TextDefaults<'_>,
 ) {
     text_style.set_font_size(font_size);
     // Letter spacing is authored in logical px; scale it by the same factor
@@ -90,6 +113,7 @@ pub fn configure_geometry(
     text_style.set_font_style(FontStyle::new(
         match style.get_weight() {
             FontWeight::Normal => Weight::NORMAL,
+            FontWeight::Medium => Weight::MEDIUM,
             FontWeight::SemiBold => Weight::SEMI_BOLD,
             FontWeight::Bold => Weight::BOLD,
             FontWeight::Light => Weight::LIGHT,
@@ -97,7 +121,13 @@ pub fn configure_geometry(
         Width::NORMAL,
         Slant::Upright,
     ));
-    if let Some(family) = style.get_font().or(default_font) {
+    // The style is reused across widgets, so its features are reset
+    // before this text's are laid on.
+    text_style.reset_font_features();
+    for (tag, value) in merged_features(defaults.features, style.get_font_features()) {
+        text_style.add_font_feature(tag, *value);
+    }
+    if let Some(family) = style.get_font().or(defaults.font) {
         text_style.set_font_families(&[family]);
     } else {
         // "No families" intent, expressed with a single unresolvable name:
@@ -121,21 +151,21 @@ pub fn configure_geometry(
 /// measured geometry matches the painted geometry.
 fn build_paragraph(
     font_collection: Option<&FontCollection>,
-    default_font: Option<&str>,
+    defaults: TextDefaults<'_>,
     style: &TextStyle,
     text: &str,
     max_width: f32,
 ) -> skia_safe::textlayout::Paragraph {
     match font_collection {
-        Some(fc) => build_with(fc, default_font, style, text, max_width),
+        Some(fc) => build_with(fc, defaults, style, text, max_width),
         None => DEFAULT_FONT_COLLECTION
-            .with(|fc| build_with(&fc.borrow(), default_font, style, text, max_width)),
+            .with(|fc| build_with(&fc.borrow(), defaults, style, text, max_width)),
     }
 }
 
 fn build_with(
     font_collection: &FontCollection,
-    default_font: Option<&str>,
+    defaults: TextDefaults<'_>,
     style: &TextStyle,
     text: &str,
     max_width: f32,
@@ -147,7 +177,7 @@ fn build_with(
         &mut paragraph_style,
         style,
         style.get_size(),
-        default_font,
+        defaults,
     );
     let mut builder = ParagraphBuilder::new(&paragraph_style, font_collection);
     builder.push_style(&text_style);
@@ -173,7 +203,7 @@ fn build_with(
 /// Measure `text` wrapped at `max_width` (logical px).
 pub fn measure(
     font_collection: Option<&FontCollection>,
-    default_font: Option<&str>,
+    defaults: TextDefaults<'_>,
     style: &TextStyle,
     text: &str,
     max_width: f32,
@@ -187,7 +217,7 @@ pub fn measure(
             line_count: 1,
         };
     }
-    let paragraph = build_paragraph(font_collection, default_font, style, text, max_width);
+    let paragraph = build_paragraph(font_collection, defaults, style, text, max_width);
     TextMetrics {
         intrinsic_width: paragraph.max_intrinsic_width(),
         height: paragraph.height(),
@@ -200,7 +230,7 @@ pub fn measure(
 /// offset is always a char boundary.
 pub fn glyph_index_at(
     font_collection: Option<&FontCollection>,
-    default_font: Option<&str>,
+    defaults: TextDefaults<'_>,
     style: &TextStyle,
     text: &str,
     max_width: f32,
@@ -209,7 +239,7 @@ pub fn glyph_index_at(
     if text.is_empty() {
         return 0;
     }
-    let paragraph = build_paragraph(font_collection, default_font, style, text, max_width);
+    let paragraph = build_paragraph(font_collection, defaults, style, text, max_width);
     let pos = paragraph.get_glyph_position_at_coordinate(Point::new(point.0, point.1));
     let idx = (pos.position.max(0) as usize).min(text.len());
     snap_to_boundary(text, idx)
@@ -220,7 +250,7 @@ pub fn glyph_index_at(
 /// boundary in `[0, text.len()]`.
 pub fn caret_geometry(
     font_collection: Option<&FontCollection>,
-    default_font: Option<&str>,
+    defaults: TextDefaults<'_>,
     style: &TextStyle,
     text: &str,
     max_width: f32,
@@ -235,7 +265,7 @@ pub fn caret_geometry(
         };
     }
     let byte_index = snap_to_boundary(text, byte_index.min(text.len()));
-    let paragraph = build_paragraph(font_collection, default_font, style, text, max_width);
+    let paragraph = build_paragraph(font_collection, defaults, style, text, max_width);
 
     // Caret before the first glyph: take the leading edge of the first char.
     // Otherwise take the trailing edge of the preceding char so the caret sits
@@ -271,7 +301,7 @@ pub fn caret_geometry(
 /// selection highlight. Empty when the range is empty.
 pub fn selection_rects(
     font_collection: Option<&FontCollection>,
-    default_font: Option<&str>,
+    defaults: TextDefaults<'_>,
     style: &TextStyle,
     text: &str,
     max_width: f32,
@@ -286,7 +316,7 @@ pub fn selection_rects(
     if start >= end {
         return Vec::new();
     }
-    let paragraph = build_paragraph(font_collection, default_font, style, text, max_width);
+    let paragraph = build_paragraph(font_collection, defaults, style, text, max_width);
     paragraph
         .get_rects_for_range(start..end, RectHeightStyle::Max, RectWidthStyle::Tight)
         .into_iter()
@@ -403,9 +433,9 @@ mod tests {
     fn letter_spacing_widens_measurement() {
         let text = "INVITATION";
         let mut style = TextStyle::default();
-        let plain = measure(None, None, &style, text, f32::INFINITY);
+        let plain = measure(None, TextDefaults::default(), &style, text, f32::INFINITY);
         style.letter_spacing = 4.0;
-        let tracked = measure(None, None, &style, text, f32::INFINITY);
+        let tracked = measure(None, TextDefaults::default(), &style, text, f32::INFINITY);
         let widened = tracked.intrinsic_width - plain.intrinsic_width;
         assert!(
             widened > 4.0 * (text.len() as f32 - 1.0) - 1.0,
@@ -473,7 +503,7 @@ let main = fn () {
     let mut style = TextStyle::default();
     style.size = 18.6;
     style.letter_spacing = 5.95;
-    let m = measure(None, None, &style, "LORD ASHWORTH", f32::INFINITY);
+    let m = measure(None, TextDefaults::default(), &style, "LORD ASHWORTH", f32::INFINITY);
     assert!(
         (rect.width - m.intrinsic_width).abs() < 0.01,
         "shrink box ({}) hugs the intrinsic width ({})",

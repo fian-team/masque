@@ -123,6 +123,13 @@ impl PresenceWidget {
         }
     }
 
+    /// The popped generations still leaving (pop mode), oldest first, for a
+    /// host that asserts on an exit in progress. Read-only: a ghost drains
+    /// itself when its springs settle.
+    pub fn ghosts(&self) -> impl Iterator<Item = &WidgetRef> {
+        self.ghosts.iter().map(|g| &g.widget)
+    }
+
     /// Pop the whole current generation out of layout flow (pop mode
     /// key change): every child gets `begin_exit()`; exit-capable
     /// children that have a layout rect become ghosts pinned at it,
@@ -532,6 +539,10 @@ impl Widget for PresenceWidget {
 
     fn set_hovered(&mut self, hovered: bool) {
         self.inner.set_hovered(hovered);
+    }
+
+    fn hover_point(&mut self, point: Option<&Point>) {
+        self.inner.hover_point(point);
     }
 
     fn is_hovered(&self) -> bool {
@@ -1312,6 +1323,7 @@ mod tests {
         let ctx = LayoutContext {
             font_collection: None,
             default_font: None,
+            default_font_features: &[],
             measure_grow_width_as_shrink: false,
             measure_grow_height_as_shrink: false,
             pass: 0,

@@ -288,6 +288,9 @@ fn collect_from_literal(lit: &Literal, out: &mut Vec<RawToken>, ctx: &mut AstCon
             collect_from_function(func, out, ctx);
         }
         Literal::Map(map) => {
+            for (_, base) in &map.spreads {
+                collect_from_expression(base, out, ctx);
+            }
             for (key, value) in &map.properties {
                 push_ident(out, key, TT_PROPERTY, 0);
                 collect_from_expression(value, out, ctx);
