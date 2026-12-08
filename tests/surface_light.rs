@@ -394,6 +394,35 @@ fn a_radial_gradient_thins_to_its_last_stop_at_the_nearest_sides() {
     assert!(rgb(&px, w, 11, 60).0 > 245, "gone at the left edge");
 }
 
+/// **A corner larger than its box is fitted to it**, as CSS and Skia's
+/// own rounded rect fit it: a pill's `corner_radius: 999` on a 100 × 30
+/// box with an inner glow paints inside the box and nowhere else. The
+/// glow strokes the corners path, which walked its arcs off the box
+/// unscaled and drew lines across the screen.
+#[test]
+fn an_oversized_corner_is_fitted_to_its_box() {
+    let mut e = env(200, 100);
+    let glow = masque::widget::style::InnerGlow {
+        color: BLACK,
+        blur: 2.0,
+        spread: 1.0,
+        offset_x: 0.0,
+        offset_y: 1.0,
+    };
+    e.draw_inner_glow(50.0, 35.0, 100.0, 30.0, &Corners::all_round(999.0), &glow);
+    let (px, w) = pixels(&mut e);
+    let mut inside = 0;
+    for y in 0..100 {
+        for x in 0..200 {
+            let dark = rgb(&px, w, x, y).0 < 250;
+            let in_box = (49..=151).contains(&x) && (34..=66).contains(&y);
+            assert!(!dark || in_box, "painted outside the box at ({x}, {y})");
+            inside += (dark && in_box) as usize;
+        }
+    }
+    assert!(inside > 0, "and the glow is drawn");
+}
+
 /// `saturate: 0` behind a panel turns what is behind it grey.
 #[test]
 fn a_backdrop_that_desaturates_turns_what_is_behind_it_grey() {

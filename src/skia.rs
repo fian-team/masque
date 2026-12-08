@@ -276,6 +276,21 @@ impl SkiaEnv {
         let trs = self.scale_dim(corners.top_right.size());
         let brs = self.scale_dim(corners.bottom_right.size());
         let bls = self.scale_dim(corners.bottom_left.size());
+        // **Corners that would overlap are scaled down together**, CSS's
+        // rule and what Skia's `RRect` does for the pure-round fast path:
+        // every size by the one factor that makes each side's two corners
+        // fit it. Unscaled, a pill's `corner_radius: 999` on a 30 px box
+        // walked arcs far outside the box, and an inner glow or a mixed
+        // border stroked along that path drew lines across the screen.
+        let fit = |side: f32, a: f32, b: f32| match a + b {
+            sum if sum > side && sum > 0.0 => side.max(0.0) / sum,
+            _ => 1.0,
+        };
+        let k = fit(sw, tls, trs)
+            .min(fit(sw, bls, brs))
+            .min(fit(sh, tls, bls))
+            .min(fit(sh, trs, brs));
+        let (tls, trs, brs, bls) = (tls * k, trs * k, brs * k, bls * k);
 
         let right = sx + sw;
         let bottom = sy + sh;
