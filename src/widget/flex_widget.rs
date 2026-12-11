@@ -398,6 +398,17 @@ impl FlexWidget {
             }
             Size::Percent(_) => 0.0, // Will be calculated during layout based on parent
         };
+        // **`max_width` before the height is measured.** A shrink height
+        // wraps its content at this width, and `layout` lays it out at the
+        // clamped one: measured at the unclamped width, a `grow` column
+        // with a `max_width` in a wide parent wrapped its text onto fewer
+        // lines than it drew, answered a height shorter than its content,
+        // and a scroll parent took that short height as its extent — the
+        // end of the page past the window could not be scrolled to.
+        let width = match self.style.max_width {
+            Some(max) => width.min(max),
+            None => width,
+        };
 
         let height = match ctx.effective_height(self.style.height) {
             Size::Fixed(h) => h,
@@ -4858,6 +4869,70 @@ mod tests {
         let list = list.downcast_ref::<FlexWidget>().expect("FlexWidget list");
         assert!((opacity_delay(&list.children[0]) - 0.1).abs() < 1e-6);
         assert!((opacity_delay(&list.children[1]) - 0.2).abs() < 1e-6);
+    }
+
+    /// **A `max_width` column measures its height at its clamped width.**
+    /// A `grow` column with a `max_width`, centred in a scroll parent far
+    /// wider than it, wraps its text at the clamped width when it is laid
+    /// out, so its height must be measured there too. Measured at the
+    /// parent's width, the text wrapped onto fewer lines, the column
+    /// answered a height shorter than what it drew, and the scroll parent's
+    /// extent fell short: the end of the column could not be scrolled to,
+    /// and a column that overflowed a little could not be scrolled at all.
+    /// The wide parent is what lets this fail: at a width near the column's
+    /// own the two measurements agree.
+    #[test]
+    fn a_max_width_column_measures_its_height_at_its_clamped_width() {
+        let src = r##"
+            let long = "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word";
+            let para = fn () {
+              Flex { style: { width: "grow", height: "shrink", direction: "column" },
+                     children: [ Text { text: long, style: { width: "grow", height: "shrink" } } ] }
+            };
+            let main = fn () {
+              Flex {
+                style: { width: 1000, height: 100, direction: "column", cross_alignment: "center", overflow: "scroll" },
+                children: [
+                  Flex {
+                    style: { width: "grow", height: "shrink", direction: "column", max_width: 200,
+                             padding: { top: 0, right: 0, bottom: 10, left: 0 }, gap: 4 },
+                    children: [ para(), para() ],
+                  },
+                ],
+              }
+            };
+        "##;
+        let mut o = crate::Masque::from_source(src, crate::runtime::config::RuntimeConfig::default())
+            .expect("from_source");
+        o.get_ui_mut().layout(1000.0, 100.0);
+        let root = o.get_ui().root.clone();
+        let column = root.lock().unwrap().get_children()[0].clone();
+        let (height, bottom) = {
+            let c = column.lock().unwrap();
+            let r = c.get_layout_rect().expect("the column is laid out");
+            let bottom = c
+                .get_children()
+                .iter()
+                .filter_map(|k| k.lock().unwrap().get_layout_rect().map(|r| r.y + r.height))
+                .fold(0.0f32, f32::max);
+            assert!((r.width - 200.0).abs() < 0.5, "the column is {} wide", r.width);
+            (r.height, bottom)
+        };
+        assert!(
+            (height - (bottom + 10.0)).abs() < 0.5,
+            "the column is {height} tall, but its content ends at {bottom} and its padding below is 10"
+        );
+        // The scroll parent reaches the column's end and no further.
+        let ui = o.get_ui_mut();
+        for _ in 0..40 {
+            ui.call_event(&Event::scroll(Point::new(500.0, 50.0), 0.0, -100.0));
+        }
+        for _ in 0..240 {
+            ui.tick_animations(1.0 / 60.0);
+            ui.layout(1000.0, 100.0);
+        }
+        let (_, oy) = root.lock().unwrap().scroll_offset();
+        assert!((oy - (height - 100.0)).abs() < 0.5, "the wheel stopped at {oy}, not at {}", height - 100.0);
     }
 
     /// A wheel over chrome is **claimed** wherever the chrome is, and
