@@ -77,3 +77,53 @@ fn the_vocabulary_knows_the_key() {
     );
     assert!(found.is_empty(), "{:?}", found.iter().map(|v| &v.path).collect::<Vec<_>>());
 }
+
+/// **A share a ceiling holds back goes to the other grow children.** Three
+/// grow boxes in an 800-px row, the first capped at 100: the other two
+/// split the 700 left, where they used to take 266 each and leave 166
+/// unclaimed at the end of the row.
+#[test]
+fn a_clamped_share_is_handed_to_the_grow_siblings() {
+    let src = r#"
+let main = fn () {
+  Flex { style: { width: "grow", height: "grow", direction: "row" }, children: [
+    Flex { key: "a", style: { width: "grow", height: 50, max_width: 100 } },
+    Flex { key: "b", style: { width: "grow", height: 50 } },
+    Flex { key: "c", style: { width: "grow", height: 50 } },
+  ] }
+};"#;
+    let o = settled(src);
+    assert_eq!(rect_of(&o, "a"), (0.0, 100.0));
+    assert_eq!(rect_of(&o, "b"), (100.0, 350.0));
+    assert_eq!(rect_of(&o, "c"), (450.0, 350.0));
+}
+
+/// The hand-off keeps the grow weights, and repeats: once `a` is frozen
+/// the share rises past `b`'s ceiling too, so `b` freezes at 300 in the
+/// second round and `c` takes everything else. A single pass would leave
+/// `b` at its first-round share of 266.
+#[test]
+fn the_hand_off_repeats_until_nobody_is_held_back_and_keeps_the_weights() {
+    let src = r#"
+let main = fn () {
+  Flex { style: { width: "grow", height: "grow", direction: "column" }, children: [
+    Flex { style: { width: "grow", height: 50, direction: "row" }, children: [
+      Flex { key: "a", style: { width: "grow", height: 50, max_width: 100 } },
+      Flex { key: "b", style: { width: "grow", height: 50, max_width: 300 } },
+      Flex { key: "c", style: { width: "grow", height: 50 } },
+    ] },
+    Flex { style: { width: "grow", height: 50, direction: "row" }, children: [
+      Flex { key: "d", style: { width: "grow", height: 50, max_width: 100 } },
+      Flex { key: "e", style: { width: { grow: 1 }, height: 50 } },
+      Flex { key: "f", style: { width: { grow: 3 }, height: 50 } },
+    ] },
+  ] }
+};"#;
+    let o = settled(src);
+    assert_eq!(rect_of(&o, "a"), (0.0, 100.0));
+    assert_eq!(rect_of(&o, "b"), (100.0, 300.0));
+    assert_eq!(rect_of(&o, "c"), (400.0, 400.0));
+    assert_eq!(rect_of(&o, "d"), (0.0, 100.0));
+    assert_eq!(rect_of(&o, "e"), (100.0, 175.0));
+    assert_eq!(rect_of(&o, "f"), (275.0, 525.0));
+}

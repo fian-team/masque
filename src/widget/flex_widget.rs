@@ -16,8 +16,9 @@ use crate::widget::{LayoutContext, UpdateResult, WidgetRef};
 /// `style` holds the currently-rendered style — the same value layout and
 /// rendering observe. During transitions it is overwritten each frame with
 /// the interpolated spring values. The user-declared target style is held
-/// in `declared_style`; `hover_style`, if set, is the alternate target
-/// used while `hovered` is true.
+/// in `declared_style`; [`Self::interaction`], if set, holds the alternate
+/// targets used while the widget is focused within, hovered or pressed
+/// (the `states:` map, see [`InteractionStyles`]).
 pub struct FlexWidget {
     pub children: Vec<WidgetRef>,
     pub event_listeners: HashMap<String, Vec<Box<dyn Fn(&Event)>>>,
@@ -31,7 +32,25 @@ pub struct FlexWidget {
     /// when the widget is not hovered. Distinct from `style`, which may
     /// transiently hold interpolated values during an active transition.
     pub declared_style: FlexStyle,
-    pub hover_style: Option<FlexStyle>,
+    /// The styles of the interaction states — `focused`, `hover` and
+    /// `pressed` from `states:` (and `hover_style`, which is
+    /// `states.hover`'s older spelling), each merged over the resting
+    /// style. `None` when the widget declares none of them, or is
+    /// `disabled`. The resting style itself already carries `selected`
+    /// and `disabled`, which are properties rather than pointer facts.
+    pub interaction: Option<Box<InteractionStyles>>,
+    /// `pressed`: a `mouse_down` landed on this box and its button is still
+    /// down. Set by [`Widget::handle_event`], cleared by the [`UI`](super::UI)
+    /// on the release ([`Widget::set_pressed`]).
+    pub pressed: bool,
+    /// `focused`: keyboard focus is on this box or on something inside it
+    /// (CSS's `:focus-within`). Kept by the [`UI`](super::UI) whenever focus
+    /// moves ([`Widget::set_focus_within`]).
+    pub focus_within: bool,
+    /// `disabled: true` — the box's own press listeners and everything
+    /// under it are inert ([`Widget::handle_event`]), it is no drag source
+    /// or drop target, and no interaction state applies to it.
+    pub disabled: bool,
     /// Style the widget is born with. When set, the widget starts at
     /// this style on first mount and transitions toward `declared_style`.
     /// `None` means no entry animation (current behavior).
@@ -197,6 +216,172 @@ struct MeasureKey {
     grow_height_as_shrink: bool,
     row: bool,
     sizes: [u32; 5],
+}
+
+/// The styles a `Flex` takes in its interaction states, each the resting
+/// style with that state's `states:` map merged over it.
+///
+/// Three states vary while the widget lives — `focused` (focus within),
+/// `hover` and `pressed` — so there are eight combinations, and the style
+/// for each is built once, when the widget is: the resting style, then
+/// `focused`, then `hover`, then `pressed`, a later layer's keys winning.
+/// Only combinations of the layers the widget actually declares are built
+/// (a widget with `hover` alone has one), and a state the widget declared
+/// nothing for selects the same style as if it did not hold.
+///
+/// `selected` and `disabled` are not here: they are properties the
+/// document sets, so the builder merges them into the resting style
+/// itself, and a disabled widget has no interaction styles at all.
+#[derive(Clone)]
+pub struct InteractionStyles {
+    /// Which of the three layers the widget declared.
+    present: u8,
+    /// Indexed by a mask of present layers; `[0]` is unused.
+    styles: [Option<FlexStyle>; 8],
+}
+
+/// **A grow share a ceiling holds back is handed to the other grow
+/// children** — CSS's flex freeze loop, for `max_width` / `max_height`.
+///
+/// `pool` is the main-axis space the grow children divide and
+/// `total_basis` their summed bases; `basis[i]` is child `i`'s (zero for a
+/// child that does not grow). `main_size(child, pool, basis)` asks a child
+/// its main-axis size when handed that pool and sibling basis — the same
+/// question its parent's `layout` asks, so the answers are memoised.
+///
+/// Each round, a grow child that answers less than its share is frozen at
+/// what it answered, and its size and basis leave the pool; the round
+/// repeats until nobody freezes. Returns, per child, the `(pool, basis)` to
+/// lay it out with: a frozen child keeps the pair it froze at (so it
+/// answers its ceiling again), the others take the last round's pair.
+/// A non-grow child's entry is `(pool, total_basis)`, unused.
+fn grow_shares(
+    children: &[WidgetRef],
+    basis: &[f32],
+    pool: f32,
+    total_basis: f32,
+    main_size: impl Fn(&WidgetRef, f32, f32) -> f32,
+) -> Vec<(f32, f32)> {
+    let mut shares = vec![(pool, total_basis); children.len()];
+    let mut frozen = vec![false; children.len()];
+    let (mut live_pool, mut live_basis) = (pool, total_basis);
+    while live_basis > 0.0 && live_pool > 0.0 {
+        let mut froze = false;
+        let (round_pool, round_basis) = (live_pool, live_basis);
+        for (i, child) in children.iter().enumerate() {
+            if basis[i] <= 0.0 || frozen[i] {
+                continue;
+            }
+            let share = round_pool * basis[i] / round_basis;
+            let size = main_size(child, round_pool, round_basis);
+            if size + 0.5 < share {
+                frozen[i] = true;
+                shares[i] = (round_pool, round_basis);
+                live_pool -= size;
+                live_basis -= basis[i];
+                froze = true;
+            }
+        }
+        if !froze {
+            break;
+        }
+    }
+    let live = (live_pool.max(0.0), live_basis);
+    for (i, share) in shares.iter_mut().enumerate() {
+        if basis[i] > 0.0 && !frozen[i] {
+            *share = live;
+        }
+    }
+    shares
+}
+
+/// The pointer events a `disabled` box swallows.
+fn is_press(name: &str) -> bool {
+    matches!(name, "mouse_down" | "mouse_up" | "contextmenu")
+}
+
+impl InteractionStyles {
+    pub const FOCUSED: u8 = 1;
+    pub const HOVER: u8 = 2;
+    pub const PRESSED: u8 = 4;
+
+    /// The look for exactly these layers, if every one of them was
+    /// declared: `exactly(HOVER)` is the hovered look, focus and press
+    /// aside.
+    pub fn exactly(&self, mask: u8) -> Option<&FlexStyle> {
+        match mask != 0 && mask & self.present == mask {
+            true => self.styles[mask as usize].as_ref(),
+            false => None,
+        }
+    }
+
+    /// Every look the widget can wear under interaction, each combination
+    /// of the declared layers once — for a reader that holds every state to
+    /// a rule (a hover must not move layout, say).
+    pub fn all(&self) -> impl Iterator<Item = &FlexStyle> {
+        self.styles.iter().flatten()
+    }
+
+    /// Build every combination of the declared layers over `resting`.
+    /// `layers` is `[focused, hover, pressed]`; each is applied with
+    /// `apply`, in that order. `None` when no layer is declared.
+    pub fn build<L>(
+        resting: &FlexStyle,
+        layers: [Option<L>; 3],
+        apply: impl Fn(&mut FlexStyle, &L),
+    ) -> Option<Box<Self>> {
+        let present = layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.is_some())
+            .fold(0u8, |mask, (i, _)| mask | (1 << i));
+        if present == 0 {
+            return None;
+        }
+        let mut styles: [Option<FlexStyle>; 8] = Default::default();
+        for mask in 1u8..8 {
+            if mask & present != mask {
+                continue;
+            }
+            let mut style = resting.clone();
+            for (i, layer) in layers.iter().enumerate() {
+                if let (true, Some(layer)) = (mask & (1 << i) != 0, layer) {
+                    apply(&mut style, layer);
+                }
+            }
+            styles[mask as usize] = Some(style);
+        }
+        Some(Box::new(Self { present, styles }))
+    }
+
+    /// The style for the states in `mask`, or `None` when none of them is
+    /// one the widget declared.
+    pub fn get(&self, mask: u8) -> Option<&FlexStyle> {
+        match mask & self.present {
+            0 => None,
+            m => self.styles[m as usize].as_ref(),
+        }
+    }
+
+    /// Whether two widgets' interaction styles differ under `equal`.
+    fn differ(
+        a: Option<&Self>,
+        b: Option<&Self>,
+        equal: impl Fn(&FlexStyle, &FlexStyle) -> bool,
+    ) -> bool {
+        match (a, b) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.present != b.present
+                    || a.styles.iter().zip(b.styles.iter()).any(|pair| match pair {
+                        (Some(x), Some(y)) => !equal(x, y),
+                        (None, None) => false,
+                        _ => true,
+                    })
+            }
+            _ => true,
+        }
+    }
 }
 
 impl FlexWidget {
@@ -478,14 +663,67 @@ impl FlexWidget {
                 // Measuring our own height: grow heights below resolve as
                 // content (see `LayoutContext::measuring_height`).
                 let measure_ctx = ctx.measuring_height();
-                let get_dimensions = |child: &WidgetRef| {
-                    let child = child.lock().expect("widget lock poisoned");
+                // A row's grow children are measured at the widths `layout`
+                // will give them, a ceiling's held-back share included
+                // (`grow_shares`), or a sibling that `layout` widens would
+                // be measured wrapping onto more lines than it draws.
+                let row_shares: Vec<(f32, f32)> = match self.style.direction.is_row()
+                    && !measure_ctx.measure_grow_width_as_shrink
+                    && !self.style.flex_wrap
+                {
+                    true => {
+                        let bases: Vec<f32> = self
+                            .children
+                            .iter()
+                            .map(|c| {
+                                let c = c.lock().expect("widget lock poisoned");
+                                match c.is_absolute_positioned() {
+                                    true => 0.0,
+                                    false => c.get_basis(&self.style.direction),
+                                }
+                            })
+                            .collect();
+                        grow_shares(
+                            &self.children,
+                            &bases,
+                            row_avail_w_for_grow,
+                            children_basis,
+                            |child, pool, basis| {
+                                child
+                                    .lock()
+                                    .expect("widget lock poisoned")
+                                    .get_dimensions(
+                                        &measure_ctx,
+                                        &self.style.direction,
+                                        width,
+                                        pool,
+                                        parent_height,
+                                        parent_available_height,
+                                        basis,
+                                    )
+                                    .0
+                            },
+                        )
+                    }
+                    false => Vec::new(),
+                };
+                let share_of = |child: &WidgetRef| {
+                    self.children
+                        .iter()
+                        .position(|c| Arc::ptr_eq(c, child))
+                        .and_then(|i| row_shares.get(i).copied())
+                        .unwrap_or((row_avail_w_for_grow, children_basis))
+                };
+                let get_dimensions = |child_ref: &WidgetRef| {
+                    let (grow_pool, grow_basis) = share_of(child_ref);
+                    let child = child_ref.lock().expect("widget lock poisoned");
                     if child.is_absolute_positioned() {
                         return (0.0, 0.0);
                     }
+                    let grows = child.get_basis(&self.style.direction) > 0.0;
                     let child_available_width = if self.style.direction.is_row() {
-                        if child.get_basis(&self.style.direction) > 0.0 {
-                            row_avail_w_for_grow
+                        if grows {
+                            grow_pool
                         } else {
                             row_avail_w
                         }
@@ -504,7 +742,10 @@ impl FlexWidget {
                         child_available_width,
                         parent_height,
                         child_available_height,
-                        children_basis,
+                        match grows {
+                            true => grow_basis,
+                            false => children_basis,
+                        },
                     )
                 };
 
@@ -625,7 +866,10 @@ impl FlexWidget {
             key_listeners: HashMap::new(),
             style: FlexStyle::default(),
             declared_style: FlexStyle::default(),
-            hover_style: None,
+            interaction: None,
+            pressed: false,
+            focus_within: false,
+            disabled: false,
             initial_style: None,
             exit_style: None,
             hovered: false,
@@ -712,7 +956,10 @@ impl FlexWidget {
             key_listeners: HashMap::new(),
             style: style.clone(),
             declared_style: style,
-            hover_style: None,
+            interaction: None,
+            pressed: false,
+            focus_within: false,
+            disabled: false,
             initial_style: None,
             exit_style: None,
             hovered: false,
@@ -755,20 +1002,75 @@ impl FlexWidget {
 
     /// The style animations are currently pulling toward. Priority:
     /// (1) `exit_style` when the widget is exiting,
-    /// (2) `hover_style` when hovered,
-    /// (3) the declared base style.
+    /// (2) the interaction style for the states that hold now —
+    ///     focused within, hovered, pressed — unless `disabled`,
+    /// (3) the declared base style, which already carries `selected` and
+    ///     `disabled`.
     fn target_style(&self) -> &FlexStyle {
         if self.exiting {
             if let Some(ref s) = self.exit_style {
                 return s;
             }
         }
-        if self.hovered {
-            if let Some(ref s) = self.hover_style {
-                return s;
+        if !self.disabled {
+            if let Some(interaction) = self.interaction.as_deref() {
+                if let Some(s) = interaction.get(self.interaction_mask()) {
+                    return s;
+                }
             }
         }
         &self.declared_style
+    }
+
+    /// The interaction states that hold now, as [`InteractionStyles`] bits.
+    /// The hovered look (`states.hover`, or the older `hover_style`) over
+    /// the resting one, if the widget declares one and is not disabled.
+    /// [`Self::interaction`] holds every state's look.
+    pub fn hover_style(&self) -> Option<&FlexStyle> {
+        self.interaction
+            .as_deref()
+            .and_then(|i| i.exactly(InteractionStyles::HOVER))
+    }
+
+    fn interaction_mask(&self) -> u8 {
+        let mut mask = 0;
+        if self.focus_within {
+            mask |= InteractionStyles::FOCUSED;
+        }
+        if self.hovered {
+            mask |= InteractionStyles::HOVER;
+        }
+        if self.pressed {
+            mask |= InteractionStyles::PRESSED;
+        }
+        mask
+    }
+
+    /// Change an interaction fact and spring from what is on screen toward
+    /// the style it selects — the one path hover, press and focus share, so
+    /// a state change animates exactly as a hover always has.
+    fn retarget_interaction(&mut self, change: impl FnOnce(&mut Self)) {
+        let old_rendered = self.style.clone();
+        let before = self.interaction_mask();
+        change(self);
+        if self.interaction_mask() == before {
+            return;
+        }
+        let new_target = self.target_style().clone();
+
+        if new_target.transitions.any_enabled() {
+            self.animations.retarget(&old_rendered, &new_target);
+            if self.animations.is_empty() {
+                self.style = new_target;
+            } else {
+                // Non-transitioned properties snap immediately (see the
+                // reconcile path in `update`).
+                self.style = self.animations.render_onto(&new_target);
+            }
+        } else {
+            self.animations = AnimationState::default();
+            self.style = new_target;
+        }
     }
 
     pub fn add_child(&mut self, child: WidgetRef) {
@@ -883,7 +1185,8 @@ impl FlexWidget {
             result.needs_repaint = true;
             result.still_animating = true;
         }
-        let target = match (self.style.tilt, self.hovered, self.pointer) {
+        let hovered = self.hovered && !self.disabled;
+        let target = match (self.style.tilt, hovered, self.pointer) {
             // The side under the pointer presses away: pointer right turns
             // the box about `y` so its right edge recedes, pointer high
             // turns it about `x` so its top edge does.
@@ -1229,7 +1532,10 @@ impl Widget for FlexWidget {
     }
 
     fn drag_payload(&self) -> Option<&crate::runtime::value::Value> {
-        self.drag_payload.as_ref()
+        match self.disabled {
+            true => None,
+            false => self.drag_payload.as_ref(),
+        }
     }
 
     fn drag_dead_zone(&self) -> Option<f32> {
@@ -1237,6 +1543,9 @@ impl Widget for FlexWidget {
     }
 
     fn accepts_drop(&self, payload: &crate::runtime::value::Value) -> bool {
+        if self.disabled {
+            return false;
+        }
         self.accepts_drop_predicate
             .as_ref()
             .map(|p| p(payload))
@@ -1244,6 +1553,11 @@ impl Widget for FlexWidget {
     }
 
     fn fire_event_listener(&self, event: &Event) -> bool {
+        // A disabled box is no drag source, no drop target and takes no
+        // context menu: every event that reaches it this way is a press's.
+        if self.disabled {
+            return false;
+        }
         if let Some(listeners) = self.event_listeners.get(&event.name) {
             for listener in listeners {
                 listener(event);
@@ -1293,11 +1607,11 @@ impl Widget for FlexWidget {
             let style_changed = !self
                 .declared_style
                 .layout_equal(&new_flex_widget.declared_style);
-            let hover_changed = match (&self.hover_style, &new_flex_widget.hover_style) {
-                (None, None) => false,
-                (Some(a), Some(b)) => !a.layout_equal(b),
-                _ => true,
-            };
+            let hover_changed = InteractionStyles::differ(
+                self.interaction.as_deref(),
+                new_flex_widget.interaction.as_deref(),
+                FlexStyle::layout_equal,
+            );
             let block_changed = self.block_interactions != new_flex_widget.block_interactions;
             let key_changed = self.key != new_flex_widget.key;
             let own_layout_changed = style_changed || hover_changed || block_changed || key_changed;
@@ -1313,11 +1627,12 @@ impl Widget for FlexWidget {
                 .declared_style
                 .paint_equal(&new_flex_widget.declared_style)
                 || self.cycle != new_flex_widget.cycle
-                || match (&self.hover_style, &new_flex_widget.hover_style) {
-                    (None, None) => false,
-                    (Some(a), Some(b)) => !a.paint_equal(b),
-                    _ => true,
-                };
+                || self.disabled != new_flex_widget.disabled
+                || InteractionStyles::differ(
+                    self.interaction.as_deref(),
+                    new_flex_widget.interaction.as_deref(),
+                    FlexStyle::paint_equal,
+                );
 
             // Snapshot the current rendered style — this is what the user
             // last saw on screen, including any mid-animation values — so
@@ -1327,7 +1642,13 @@ impl Widget for FlexWidget {
             // Adopt the new target (and optional hover override). Child
             // widgets carry over their own animation state via reconciliation.
             self.declared_style = new_flex_widget.declared_style.clone();
-            self.hover_style = new_flex_widget.hover_style.clone();
+            self.interaction = new_flex_widget.interaction.take();
+            self.disabled = new_flex_widget.disabled;
+            // A box that stopped declaring a press style, or was disabled,
+            // is not left pressed by a release it will never be told of.
+            if self.interaction.is_none() {
+                self.pressed = false;
+            }
             self.initial_style = new_flex_widget.initial_style.clone();
             self.exit_style = new_flex_widget.exit_style.clone();
             self.block_interactions = new_flex_widget.block_interactions;
@@ -1497,6 +1818,22 @@ impl Widget for FlexWidget {
             }
             // For click events, first check if this widget contains the point
             if self.contains_point(point) {
+                // A disabled box is inert to a press: nothing in it fires,
+                // nothing above it fires for it, and the press stops here
+                // as a click on a disabled HTML button does. A wheel still
+                // scrolls it and what is in it.
+                if self.disabled && is_press(&event.name) {
+                    ctx.listener_fired = true;
+                    return true;
+                }
+                if event.name == "mouse_down" {
+                    if let Some(interaction) = self.interaction.as_deref() {
+                        if interaction.get(InteractionStyles::PRESSED).is_some() {
+                            self.set_pressed(true);
+                            ctx.pressed.push(std::sync::Arc::downgrade(_self_ref));
+                        }
+                    }
+                }
                 // Handle scroll events for scrollable containers
                 if let Some((_, dy)) = event.scroll_delta {
                     if self.style.overflow == Overflow::Scroll {
@@ -1785,6 +2122,63 @@ impl Widget for FlexWidget {
             available_height
         };
 
+        // What each grow child is handed: its share of the pool, after the
+        // shares a `max_width` / `max_height` holds back have gone to the
+        // other grow children (`grow_shares`). Not while this pass measures
+        // grow on the main axis as content — there is no share to hold back.
+        let row = self.style.direction.is_row();
+        let measuring_main = match row {
+            true => ctx.measure_grow_width_as_shrink,
+            false => ctx.measure_grow_height_as_shrink,
+        };
+        let grow_avail = |pool: f32| match row {
+            true => (pool, available_height_for_grow),
+            false => (available_width_for_grow, pool),
+        };
+        let grow_pool = match row {
+            true => available_width_for_grow,
+            false => available_height_for_grow,
+        };
+        let shares = match measuring_main || self.style.flex_wrap {
+            true => vec![(grow_pool, children_basis); self.children.len()],
+            false => grow_shares(
+                &self.children,
+                &child_main_basis,
+                grow_pool,
+                children_basis,
+                |child, pool, basis| {
+                    let (avail_w, avail_h) = grow_avail(pool);
+                    let dims = child.lock().expect("widget lock poisoned").get_dimensions(
+                        ctx,
+                        &self.style.direction,
+                        content_width,
+                        avail_w,
+                        content_height,
+                        avail_h,
+                        basis,
+                    );
+                    if row {
+                        dims.0
+                    } else {
+                        dims.1
+                    }
+                },
+            ),
+        };
+        // Per child: the available width and height, and the sibling basis,
+        // it is measured and laid out with.
+        let child_inputs: Vec<(f32, f32, f32)> = (0..self.children.len())
+            .map(|i| {
+                if child_main_basis[i] > 0.0 {
+                    let (pool, basis) = shares[i];
+                    let (w, h) = grow_avail(pool);
+                    (w, h, basis)
+                } else {
+                    (available_width, child_available_height, children_basis)
+                }
+            })
+            .collect();
+
         // Compute dimensions for every child once and cache the results.
         // Absolute-positioned children get None so they are skipped in the
         // normal-flow calculations below.
@@ -1797,11 +2191,7 @@ impl Widget for FlexWidget {
                 if child.is_absolute_positioned() {
                     return None;
                 }
-                let (avail_w, avail_h) = if child_main_basis[i] > 0.0 {
-                    (available_width_for_grow, available_height_for_grow)
-                } else {
-                    (available_width, child_available_height)
-                };
+                let (avail_w, avail_h, basis) = child_inputs[i];
                 Some(child.get_dimensions(
                     ctx,
                     &self.style.direction,
@@ -1809,7 +2199,7 @@ impl Widget for FlexWidget {
                     avail_w,
                     content_height,
                     avail_h,
-                    children_basis,
+                    basis,
                 ))
             })
             .collect();
@@ -2007,11 +2397,7 @@ impl Widget for FlexWidget {
                 }
             }
 
-            let (avail_w, avail_h) = if child_main_basis[i] > 0.0 {
-                (available_width_for_grow, available_height_for_grow)
-            } else {
-                (available_width, child_available_height)
-            };
+            let (avail_w, avail_h, basis) = child_inputs[i];
             child.layout(
                 ctx,
                 child_x,
@@ -2021,7 +2407,7 @@ impl Widget for FlexWidget {
                 avail_w,
                 content_height,
                 avail_h,
-                children_basis,
+                basis,
             );
 
             if !self.style.direction.is_reverse() {
@@ -2229,23 +2615,21 @@ impl Widget for FlexWidget {
         if self.hovered == hovered {
             return;
         }
-        let old_rendered = self.style.clone();
-        self.hovered = hovered;
-        let new_target = self.target_style().clone();
+        self.retarget_interaction(|w| w.hovered = hovered);
+    }
 
-        if new_target.transitions.any_enabled() {
-            self.animations.retarget(&old_rendered, &new_target);
-            if self.animations.is_empty() {
-                self.style = new_target;
-            } else {
-                // Non-transitioned properties snap immediately (see the
-                // reconcile path in `update`).
-                self.style = self.animations.render_onto(&new_target);
-            }
-        } else {
-            self.animations = AnimationState::default();
-            self.style = new_target;
+    fn set_pressed(&mut self, pressed: bool) {
+        if self.pressed == pressed {
+            return;
         }
+        self.retarget_interaction(|w| w.pressed = pressed);
+    }
+
+    fn set_focus_within(&mut self, within: bool) {
+        if self.focus_within == within {
+            return;
+        }
+        self.retarget_interaction(|w| w.focus_within = within);
     }
 
     fn hover_point(&mut self, point: Option<&Point>) {

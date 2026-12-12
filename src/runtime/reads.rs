@@ -60,6 +60,14 @@ pub fn of(module: &Function) -> Vec<String> {
 fn walk_function(function: &Function, local: &mut Vec<String>, found: &mut BTreeSet<String>) {
     let depth = local.len();
     local.extend(function.arguments.iter().map(|a| a.get()));
+    // A component's props are locals, and a default is read in the
+    // component's scope after the props before it are bound.
+    for prop in function.props.iter().flatten() {
+        if let Some(default) = &prop.default {
+            walk(default, local, found);
+        }
+        local.push(prop.name.get());
+    }
     walk_block(&function.body, local, found);
     local.truncate(depth);
 }

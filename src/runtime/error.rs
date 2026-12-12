@@ -44,6 +44,12 @@ pub enum RuntimeError {
     /// `Masque::watch_typed` was called on a module that didn't
     /// declare `host_state {}` — typed mode requires it.
     SchemaMissing,
+    /// The document, or a file it imports, writes a style key, a value
+    /// or a sub-key masque does not have, or a widget property inside a
+    /// style map. Raised at load in a debug build
+    /// ([`VocabularyPolicy`](crate::widget::vocabulary::VocabularyPolicy)),
+    /// each violation naming its file, line and the nearest valid name.
+    Vocabulary(Vec<crate::widget::vocabulary::Violation>),
 }
 
 impl From<std::io::Error> for RuntimeError {
@@ -88,6 +94,17 @@ impl std::fmt::Display for RuntimeError {
                 f,
                 "Schema missing: typed mode requires `host_state {{}}` declaration"
             ),
+            RuntimeError::Vocabulary(violations) => {
+                write!(
+                    f,
+                    "{} word(s) masque does not have (a release build would draw without them):",
+                    violations.len()
+                )?;
+                for violation in violations {
+                    write!(f, "\n  {violation}")?;
+                }
+                Ok(())
+            }
         }
     }
 }

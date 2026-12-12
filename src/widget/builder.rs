@@ -383,6 +383,105 @@ fn optional_map_property<'a>(
     }
 }
 
+// ---------------------------------------------------------------------
+// Inherited pass-through.
+// ---------------------------------------------------------------------
+
+thread_local! {
+    /// Whether the widget being built is under a `pass_through: true`
+    /// container. A widget tree is built depth-first on one thread, by one
+    /// call, so the flag is set for exactly the duration of a container's
+    /// children and restored after them (on an error too).
+    static PASS_THROUGH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a widget built now inherits pass-through from an ancestor.
+fn inherited_pass_through() -> bool {
+    PASS_THROUGH.with(|c| c.get())
+}
+
+/// The pass-through a container passes to its children: its own
+/// `pass_through:` when it says one, otherwise what it inherited.
+/// `pass_through: false` ends an ancestor's for this subtree.
+fn pass_through_of(descriptor: &WidgetDescriptor) -> bool {
+    match descriptor.properties.get("pass_through") {
+        Some(Value::Boolean(b)) => *b,
+        _ => inherited_pass_through(),
+    }
+}
+
+/// Build `children` with inherited pass-through set to `on`.
+fn with_pass_through<T>(on: bool, build: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PASS_THROUGH.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(PASS_THROUGH.with(|c| c.replace(on)));
+    build()
+}
+
+/// A widget's `block_interactions`: what it says, or — when it says
+/// nothing — `false` under pass-through and `true` otherwise.
+fn block_interactions_of(descriptor: &WidgetDescriptor) -> bool {
+    match descriptor.properties.get("block_interactions") {
+        Some(Value::Boolean(b)) => *b,
+        _ => !pass_through_of(descriptor),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Interaction states.
+// ---------------------------------------------------------------------
+
+/// A boolean widget property, `false` when absent.
+fn flag(descriptor: &WidgetDescriptor, name: &str) -> bool {
+    matches!(descriptor.properties.get(name), Some(Value::Boolean(true)))
+}
+
+/// One state's style map out of `states:`.
+fn state_map<'a>(
+    descriptor: &'a WidgetDescriptor,
+    state: &str,
+) -> Option<&'a HashMap<String, Value>> {
+    match descriptor.properties.get("states") {
+        Some(Value::Map(states)) => match states.get(state) {
+            Some(Value::Map(map)) => Some(map),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The style maps of the `hover` state: `hover_style`, then
+/// `states.hover` over it. Empty when neither is written.
+fn hover_maps(descriptor: &WidgetDescriptor) -> Vec<&HashMap<String, Value>> {
+    optional_hover_style_map(descriptor)
+        .into_iter()
+        .chain(state_map(descriptor, "hover"))
+        .collect()
+}
+
+/// The resting style a widget with `selected` / `disabled` rests at:
+/// `base`, then `states.selected` if it is selected, then
+/// `states.disabled` if it is disabled.
+fn resting_style<S: Clone>(
+    descriptor: &WidgetDescriptor,
+    base: &S,
+    apply: impl Fn(&mut S, &HashMap<String, Value>),
+) -> S {
+    let mut style = base.clone();
+    for (property, state) in [("selected", "selected"), ("disabled", "disabled")] {
+        if flag(descriptor, property) {
+            if let Some(map) = state_map(descriptor, state) {
+                apply(&mut style, map);
+            }
+        }
+    }
+    style
+}
+
 /// Apply flex style properties from a map onto a mutable `FlexStyle`.
 fn apply_flex_style_from_map(style: &mut FlexStyle, map: &HashMap<String, Value>) {
     for (key, value) in map {
@@ -1075,10 +1174,11 @@ fn create_flex_widget(
     // execute_module returns with an empty call_stack.
     flex_widget.owned_path_prefix = descriptor.owned_path.clone();
 
-    // block_interactions: when false, clicks are only "handled" if a child or listener handled them
-    if let Some(Value::Boolean(b)) = descriptor.properties.get("block_interactions") {
-        flex_widget.block_interactions = *b;
-    }
+    // block_interactions: when false, clicks are only "handled" if a child
+    // or listener handled them. Unsaid, it is `false` under pass-through.
+    flex_widget.block_interactions = block_interactions_of(descriptor);
+    let pass_through = pass_through_of(descriptor);
+    flex_widget.disabled = flag(descriptor, "disabled");
     if let Some(Value::Boolean(b)) = descriptor.properties.get("hover_with_parent") {
         flex_widget.hover_with_parent = *b;
     }
@@ -1222,41 +1322,61 @@ fn create_flex_widget(
         flex_widget.drag_preview = Some(preview_ref);
     }
 
-    if let Some(value) = descriptor.properties.get("children") {
-        if let Value::Array(children_array) = value {
-            for child_value in children_array.iter() {
-                if let Value::Widget(child_widget) = child_value {
-                    let child_ref = widget_value_to_widget_ref(
-                        registry,
-                        runtime,
-                        &Value::Widget(child_widget.clone()),
-                    )?;
-                    children.push(child_ref);
+    with_pass_through(pass_through, || -> Result<(), BridgeError> {
+        if let Some(value) = descriptor.properties.get("children") {
+            if let Value::Array(children_array) = value {
+                for child_value in children_array.iter() {
+                    if let Value::Widget(child_widget) = child_value {
+                        let child_ref = widget_value_to_widget_ref(
+                            registry,
+                            runtime,
+                            &Value::Widget(child_widget.clone()),
+                        )?;
+                        children.push(child_ref);
+                    }
                 }
+            } else if let Value::Widget(child_widget) = value {
+                let child_ref = widget_value_to_widget_ref(
+                    registry,
+                    runtime,
+                    &Value::Widget(child_widget.clone()),
+                )?;
+                children.push(child_ref);
             }
-        } else if let Value::Widget(child_widget) = value {
-            let child_ref = widget_value_to_widget_ref(
-                registry,
-                runtime,
-                &Value::Widget(child_widget.clone()),
-            )?;
-            children.push(child_ref);
         }
-    }
+        Ok(())
+    })?;
 
     if let Some(style_map) = optional_style_map(descriptor) {
         apply_flex_style_from_map(&mut style, style_map);
     }
+    // `selected` and `disabled` are the document's to say, so they are the
+    // resting style rather than a state the pointer moves through.
+    let style = resting_style(descriptor, &style, apply_flex_style_from_map);
 
     // Declared style is the authored target; `style` is kept in sync and
     // is what layout/rendering observes. Only diverges mid-transition.
     flex_widget.declared_style = style.clone();
     flex_widget.style = style;
 
-    if let Some(hover_map) = optional_hover_style_map(descriptor) {
-        let mut hover_style = flex_widget.declared_style.clone();
-        apply_flex_style_from_map(&mut hover_style, hover_map);
-        flex_widget.hover_style = Some(hover_style);
+    // The interaction states, over the resting style: focus within, then
+    // hover, then pressed. A disabled widget has none — it does not
+    // answer to the pointer or to focus.
+    if !flex_widget.disabled {
+        let hover = hover_maps(descriptor);
+        flex_widget.interaction = crate::widget::flex_widget::InteractionStyles::build(
+            &flex_widget.declared_style,
+            [
+                state_map(descriptor, "focused").map(|m| vec![m]),
+                (!hover.is_empty()).then_some(hover),
+                state_map(descriptor, "pressed").map(|m| vec![m]),
+            ],
+            |style, maps| {
+                for map in maps {
+                    apply_flex_style_from_map(style, map);
+                }
+            },
+        );
     }
 
     // `initial:` — style the widget is born with. Defaults to the
@@ -1382,32 +1502,38 @@ fn create_presence_widget(
         presence.inner.style = presence.inner.declared_style.clone();
     }
 
+    // A Presence never blocks by itself; `pass_through` is what it hands
+    // to the content it swaps.
+    let pass_through = pass_through_of(descriptor);
     let mut children: Vec<WidgetRef> = Vec::new();
-    if let Some(value) = descriptor.properties.get("children") {
-        match value {
-            Value::Array(children_array) => {
-                for child_value in children_array.iter() {
-                    if let Value::Widget(child_widget) = child_value {
-                        let child_ref = widget_value_to_widget_ref(
-                            registry,
-                            runtime,
-                            &Value::Widget(child_widget.clone()),
-                        )?;
-                        children.push(child_ref);
+    with_pass_through(pass_through, || -> Result<(), BridgeError> {
+        if let Some(value) = descriptor.properties.get("children") {
+            match value {
+                Value::Array(children_array) => {
+                    for child_value in children_array.iter() {
+                        if let Value::Widget(child_widget) = child_value {
+                            let child_ref = widget_value_to_widget_ref(
+                                registry,
+                                runtime,
+                                &Value::Widget(child_widget.clone()),
+                            )?;
+                            children.push(child_ref);
+                        }
                     }
                 }
+                Value::Widget(child_widget) => {
+                    let child_ref = widget_value_to_widget_ref(
+                        registry,
+                        runtime,
+                        &Value::Widget(child_widget.clone()),
+                    )?;
+                    children.push(child_ref);
+                }
+                _ => {}
             }
-            Value::Widget(child_widget) => {
-                let child_ref = widget_value_to_widget_ref(
-                    registry,
-                    runtime,
-                    &Value::Widget(child_widget.clone()),
-                )?;
-                children.push(child_ref);
-            }
-            _ => {}
         }
-    }
+        Ok(())
+    })?;
     presence.inner.children = children;
 
     Ok(Arc::new(Mutex::new(presence)))
@@ -1702,53 +1828,60 @@ fn create_portal_widget(
         ));
     }
 
+    // A portal's content is seated in a layer of its own — a popover, a
+    // modal, a tooltip — and does not inherit the pass-through of the
+    // container it is declared in: a dialog opened from a click-through
+    // HUD still takes its clicks.
     let mut children: Vec<WidgetRef> = Vec::new();
-    if let Some(value) = descriptor.properties.get("children") {
-        match value {
-            Value::Array(children_array) => {
-                for child_value in children_array.iter() {
-                    match child_value {
-                        Value::Widget(child_widget) => {
-                            let child_ref = widget_value_to_widget_ref(
-                                registry,
-                                runtime,
-                                &Value::Widget(child_widget.clone()),
-                            )?;
-                            children.push(child_ref);
-                        }
-                        other => {
-                            return Err(BridgeError::InvalidPropertyType(
-                                "children".to_string(),
-                                format!(
-                                    "Portal expects 'children' (array of widgets); \
-                                     got non-widget element {:?}",
-                                    other
-                                ),
-                            ));
+    with_pass_through(false, || -> Result<(), BridgeError> {
+        if let Some(value) = descriptor.properties.get("children") {
+            match value {
+                Value::Array(children_array) => {
+                    for child_value in children_array.iter() {
+                        match child_value {
+                            Value::Widget(child_widget) => {
+                                let child_ref = widget_value_to_widget_ref(
+                                    registry,
+                                    runtime,
+                                    &Value::Widget(child_widget.clone()),
+                                )?;
+                                children.push(child_ref);
+                            }
+                            other => {
+                                return Err(BridgeError::InvalidPropertyType(
+                                    "children".to_string(),
+                                    format!(
+                                        "Portal expects 'children' (array of widgets); \
+                                         got non-widget element {:?}",
+                                        other
+                                    ),
+                                ));
+                            }
                         }
                     }
                 }
-            }
-            // Single widget: promote to a 1-element array.
-            Value::Widget(child_widget) => {
-                let child_ref = widget_value_to_widget_ref(
-                    registry,
-                    runtime,
-                    &Value::Widget(child_widget.clone()),
-                )?;
-                children.push(child_ref);
-            }
-            other => {
-                return Err(BridgeError::InvalidPropertyType(
-                    "children".to_string(),
-                    format!(
-                        "Portal expects 'children' (array of widgets); got {:?}",
-                        other
-                    ),
-                ));
+                // Single widget: promote to a 1-element array.
+                Value::Widget(child_widget) => {
+                    let child_ref = widget_value_to_widget_ref(
+                        registry,
+                        runtime,
+                        &Value::Widget(child_widget.clone()),
+                    )?;
+                    children.push(child_ref);
+                }
+                other => {
+                    return Err(BridgeError::InvalidPropertyType(
+                        "children".to_string(),
+                        format!(
+                            "Portal expects 'children' (array of widgets); got {:?}",
+                            other
+                        ),
+                    ));
+                }
             }
         }
-    }
+        Ok(())
+    })?;
     // A hover-opened portal holds its content out of the tree until the
     // first hover mounts it.
     if portal.open_on_hover {
@@ -1793,11 +1926,16 @@ fn create_text_widget(
     if let Some(style_map) = style_props {
         apply_text_style_from_map(&mut style, style_map);
     }
-    text_widget.style = style;
+    // `selected` and `disabled` rest the text in their states' styles, and
+    // a disabled text takes no hover — the same order a `Flex` uses.
+    text_widget.style = resting_style(descriptor, &style, apply_text_style_from_map);
 
-    if let Some(hover_map) = optional_hover_style_map(descriptor) {
+    let hover = hover_maps(descriptor);
+    if !hover.is_empty() && !flag(descriptor, "disabled") {
         let mut hover_style = text_widget.style.clone();
-        apply_text_style_from_map(&mut hover_style, hover_map);
+        for map in hover {
+            apply_text_style_from_map(&mut hover_style, map);
+        }
         text_widget.hover_style = Some(hover_style);
     }
     if let Some(Value::Boolean(b)) = descriptor.properties.get("hover_with_parent") {
@@ -2240,19 +2378,23 @@ fn create_grid_widget(
         apply_grid_style_from_map(&mut grid.style, style_map);
     }
 
-    if let Some(Value::Array(children_array)) = descriptor.properties.get("children") {
-        for child_value in children_array.iter() {
-            if let Value::Widget(child_widget) = child_value {
-                let placement = extract_grid_placement(&child_widget.properties);
-                let child_ref = widget_value_to_widget_ref(
-                    registry,
-                    runtime,
-                    &Value::Widget(child_widget.clone()),
-                )?;
-                grid.children.push((placement, child_ref));
+    let pass_through = pass_through_of(descriptor);
+    with_pass_through(pass_through, || -> Result<(), BridgeError> {
+        if let Some(Value::Array(children_array)) = descriptor.properties.get("children") {
+            for child_value in children_array.iter() {
+                if let Value::Widget(child_widget) = child_value {
+                    let placement = extract_grid_placement(&child_widget.properties);
+                    let child_ref = widget_value_to_widget_ref(
+                        registry,
+                        runtime,
+                        &Value::Widget(child_widget.clone()),
+                    )?;
+                    grid.children.push((placement, child_ref));
+                }
             }
         }
-    }
+        Ok(())
+    })?;
 
     register_event_listener(
         &mut grid.event_listeners,

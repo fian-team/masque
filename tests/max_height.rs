@@ -75,3 +75,19 @@ fn the_vocabulary_knows_the_key() {
     );
     assert!(found.is_empty(), "{:?}", found.iter().map(|v| &v.path).collect::<Vec<_>>());
 }
+
+/// A column hands a clamped share on as a row does: a grow box capped at
+/// 100 in a 600-px column leaves the other grow box 500.
+#[test]
+fn a_clamped_share_is_handed_to_the_grow_siblings() {
+    let src = r#"
+let main = fn () {
+  Flex { style: { width: "grow", height: "grow", direction: "column" }, children: [
+    Flex { key: "capped", style: { width: 100, height: "grow", max_height: 100 } },
+    Flex { key: "rest", style: { width: 100, height: "grow" } },
+  ] }
+};"#;
+    let o = settled(src);
+    assert_eq!(height_of(&o, "capped"), 100.0);
+    assert_eq!(height_of(&o, "rest"), 500.0);
+}

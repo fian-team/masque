@@ -924,32 +924,27 @@ impl Runtime {
     ) -> Result<Runtime, RuntimeError> {
         let path_buf = path.as_ref().to_path_buf();
         let source = fs::read_to_string(&path_buf)?;
-        let mut runtime = Self::from_source(&source, config)?;
-        // What the ROOT document's own relative imports resolve against.
-        // Without this a mounted file's `./sibling.masque` would fall back to
-        // the flat lookup and could be answered by an embedded source of
-        // the same spelling — which is the whole defect, at the one place
-        // it is most likely to bite.
-        runtime.imports.root_file = Some(
-            path_buf
-                .canonicalize()
-                .unwrap_or_else(|_| path_buf.clone()),
-        );
-        if runtime.project_root().is_none() {
-            runtime.set_project_root(
-                path_buf
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(|| PathBuf::from(".")),
-            );
-        }
-        Ok(runtime)
+        Self::load(&source, config, Some(path_buf))
     }
 
     pub fn from_source(
         source: &str,
         config: Option<RuntimeConfig>,
     ) -> Result<Runtime, RuntimeError> {
+        Self::load(source, config, None)
+    }
+
+    /// Build a runtime for `source`, read from `file` when it has one, and
+    /// put it and every file it imports through the vocabulary gate.
+    fn load(
+        source: &str,
+        config: Option<RuntimeConfig>,
+        file: Option<PathBuf>,
+    ) -> Result<Runtime, RuntimeError> {
+        let policy = config
+            .as_ref()
+            .and_then(|c| c.vocabulary_policy)
+            .unwrap_or_else(crate::widget::vocabulary::VocabularyPolicy::for_this_build);
         let mut scanner = Scanner::new(source.to_string());
         let tokens = scanner.scan();
 
@@ -1006,7 +1001,68 @@ impl Runtime {
 
         runtime.set_module(module.clone());
 
+        if let Some(path_buf) = file.as_ref() {
+            // What the ROOT document's own relative imports resolve against.
+            // Without this a mounted file's `./sibling.masque` would fall back to
+            // the flat lookup and could be answered by an embedded source of
+            // the same spelling — which is the whole defect, at the one place
+            // it is most likely to bite.
+            runtime.imports.root_file = Some(
+                path_buf
+                    .canonicalize()
+                    .unwrap_or_else(|_| path_buf.clone()),
+            );
+            if runtime.project_root().is_none() {
+                runtime.set_project_root(
+                    path_buf
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from(".")),
+                );
+            }
+        }
+
+        runtime.check_vocabulary(source, &module, file.as_deref(), policy)?;
+
         Ok(runtime)
+    }
+
+    /// The vocabulary gate: every word the document and its imports write
+    /// against what masque has, at load, before anything is built
+    /// ([`crate::widget::vocabulary`]). Every screen is read, drawn or
+    /// not, so a typo in a screen no test renders still fails the load.
+    fn check_vocabulary(
+        &self,
+        source: &str,
+        module: &Function,
+        file: Option<&Path>,
+        policy: crate::widget::vocabulary::VocabularyPolicy,
+    ) -> Result<(), RuntimeError> {
+        let name = match file {
+            Some(file) => file.display().to_string(),
+            None => "<source>".to_string(),
+        };
+        let mut files = vec![(name, source.to_string())];
+        files.extend(crate::runtime::imports::sources(
+            module,
+            &self.imports.space(),
+            self.imports.importing_from().as_deref(),
+        ));
+        let violations = crate::widget::vocabulary::scan_sources(&files);
+        if violations.is_empty() {
+            return Ok(());
+        }
+        match policy {
+            crate::widget::vocabulary::VocabularyPolicy::Reject => {
+                Err(RuntimeError::Vocabulary(violations))
+            }
+            crate::widget::vocabulary::VocabularyPolicy::Warn => {
+                for violation in violations {
+                    eprintln!("[masque] {violation}");
+                }
+                Ok(())
+            }
+        }
     }
 }
 

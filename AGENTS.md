@@ -194,7 +194,7 @@ let glass = { background_color: c, backdrop_filter: { blur: 24 }, corner_radius:
 Flex { style: { ...glass, width: 440, corner_radius: 8 } }   // radius 8 wins
 ```
 
-Spreading anything but a map is a runtime error. The source scan of strict vocabulary checks only the keys written in the literal; the builder check sees the merged map, so a misspelled key in a fragment is still caught once a widget wears it.
+Spreading anything but a map is a runtime error. The source scan of strict vocabulary follows a spread to the map it names, so a misspelled key in a fragment is reported at the line the fragment wrote it on.
 
 ### Functions
 
@@ -208,6 +208,30 @@ let add = fn (a: int, b: int): int {
   a + b
 };
 ```
+
+### Components
+
+A **component** is a `fn` whose one parameter is a map of props, written as a destructuring pattern with defaults. It is called with a widget literal: the properties are the props, and `children` is a prop like any other.
+
+```masque
+let Button = fn ({ label, variant = "secondary", disabled = false, children = [] }) {
+  Flex {
+    disabled: disabled,
+    style: match variant { "primary" => primary_look, _ => secondary_look },
+    states: { hover: lift, pressed: sink },
+    children: [ Text { text: label } ],
+  }
+};
+
+Button { label: "Create", variant: "primary" }   // variant given, disabled and children defaulted
+Button { label: "Cancel" }                       // every default
+```
+
+- **A prop with `= value` takes that value when the call leaves it out; a prop without one is required.** A default is an expression evaluated in the component's own scope at the call, so it may read an earlier prop (`{ size = 12, line = size * 1.4 }`) or anything the file can see.
+- **Which literal is a call:** `Name { … }` is a component call when `Name` is a binding in scope — a local, a captured variable, or a top-level name an import brings (`import "@lib/controls.masque";`). Any other name is a widget type, built-in or host-registered, exactly as before. A binding shadows a built-in name, as any binding does.
+- **Checked at load.** Under the strict vocabulary policy, the load-time scan reads every call site it can resolve to its declaration — in the same file or across an import — and refuses a prop the component does not declare, naming the nearest one (`` `lable` is not a property of Button — did you mean `label`? ``), and a call that leaves out a required prop (`Button needs the prop `label`, which has no default`).
+- **Checked again at the call**, for a props map put together at run time (`Button(props)` works too, with a map): an undeclared key is an error in a debug build and a warning in a release build; a missing required prop is always an error.
+- The design and its reasons are in `docs/internal/LANGUAGE.md`, *Components*.
 
 ### Widgets
 
@@ -235,6 +259,43 @@ Flex {
   ],
 }
 ```
+
+#### Interaction states
+
+A `Flex` declares the look of each state it can be in, and merges the right one itself:
+
+```masque
+Flex {
+  selected: row.chosen,          // a fact the document knows
+  disabled: !row.ready,          // likewise
+  style:  { background_color: rest, transition: { background_color: "spring", transform: "spring" } },
+  states: {
+    hover:    { background_color: wash, transform: { scale: 1.02 } },
+    pressed:  { transform: { scale: 0.98 } },
+    selected: { background_color: accent },
+    disabled: { opacity: 0.45, cursor: "default" },
+    focused:  { border: { width: 1, color: ring, style: "solid" } },
+  },
+  mouse_down: fn () { event("choose", row.id); },
+  children: [ … ],
+}
+```
+
+- **Precedence, lowest to highest:** `style`, then `selected`, then `focused`, then `hover`, then `pressed`; a later layer's keys win, and a key no layer names keeps the resting value. **`disabled` outranks everything**: a disabled widget rests at `style` + `selected` + `disabled` and no pointer or focus state applies to it. Hover over a selected control shows the hover layer, so a control's hover always differs from its selected look.
+- `selected:` and `disabled:` are boolean widget properties, beside `style`. `hover`, `pressed` and `focused` are tracked by the widget: **`pressed`** holds from a `mouse_down` on the box until the button is released, wherever the pointer is by then; **`focused`** is *focus within* — keyboard focus is on the box or anything inside it — so a field's frame can light while the `TextInput` in it is focused.
+- **A disabled box is inert:** its press listeners (`mouse_down`, `mouse_up`, `contextmenu`) and every listener under it do not fire, an ancestor's listener does not fire for a press on it, and the press stops there (it still blocks, as any box does). It is no drag source and no drop target. A wheel still scrolls it.
+- **State changes animate exactly as hover always has** — on the `transition:` springs the resting style declares, from whatever is on screen.
+- **`hover_style` is the older spelling of `states.hover`.** It keeps working; beside `states.hover`, the state's keys win.
+- A `Text` takes `states: { hover, selected, disabled }` and the two properties, in the same order (a text has no press and no focus).
+- Hover still follows the hover walk and `hover_with_parent`, and whether a box blocks is still `block_interactions` (or `pass_through`, below): a state is a look, not a hit-test rule.
+
+#### `pass_through` — a click-through layer
+
+`pass_through: true` on a `Flex`, `Presence` or `Grid` makes it and **every descendant** default to `block_interactions: false`, so presses, hover-blocking and wheels reach whatever is under the document (a HUD over a 3D world). A descendant that says `block_interactions: true` blocks again; a descendant that says `pass_through: false` ends the inheritance for its own subtree. A widget with a pointer listener still takes its press, as it does under `block_interactions: false`. **A `Portal`'s content does not inherit it**: a dialog opened from a click-through layer is seated in a layer of its own and takes its clicks. Like `block_interactions`, it is a widget property, never a style key.
+
+#### `max_width` and `max_height`
+
+Both are style keys and are CSS's `max-width` / `max-height`: a ceiling on whatever size the sizing rules resolve — a `shrink`, a `grow` share or a fixed size alike (the ceiling wins over a fixed size). **A grow share a ceiling holds back goes to the other `grow` children** on that axis, in proportion to their weights, and the hand-off repeats until no ceiling is passed (CSS's flex freeze loop): three grow boxes in an 800-px row, the first capped at 100, lay out 100 / 350 / 350.
 
 ### Events
 
@@ -951,34 +1012,48 @@ log expression;  // prints value to stderr
 
 ## Strict Vocabulary
 
-Masque drops what it does not recognise — **keys and values alike**. A
-widget with a misspelled property parses, lays out, draws, and is wrong,
-with no error and nothing in a test: `on_click` where the listener is
-`mouse_down`, `font_size` where the text style key is `size`, `wrap`
-where the Flex property is `flex_wrap`, `cross_alignment: "stretch"`
-where the closed set has no such member and the builder reads `start`.
+Masque's builder drops what it does not recognise — **keys and values
+alike**. A widget with a misspelled property would parse, lay out, draw,
+and be wrong: `on_click` where the listener is `mouse_down`, `font_size`
+where the text style key is `size`, `wrap` where the Flex property is
+`flex_wrap`, `cross_alignment: "stretch"` where the closed set has no such
+member and the builder reads `start`, `padding: { horizontal: 12 }` where
+the sub-keys are `top`, `right`, `bottom` and `left`, and
+`block_interactions` written inside `style: {}` where the widget reads it
+beside `style`.
 
 `widget::vocabulary` is the vocabulary written down once, beside
 `widget::builder`, and two things read it.
 
-**A source scan**, which knows where things are:
+**The load-time gate.** `Runtime::from_source` and `Runtime::from_file`
+(so every mount, every `Masque::watch`, and every hot reload) scan the
+document and every file it imports (`vocabulary::scan_sources`), over
+every screen whether or not anything renders it. The scan follows what
+the source can say: a literal style map, a `let`-bound one, a spread, a
+`match` arm, a member of a map (`tokens.panel`), and a helper's result.
+`VocabularyPolicy` decides what a finding does:
+
+- **A debug build refuses the document**
+  (`RuntimeError::Vocabulary`), each violation naming its file, line and
+  column and the nearest valid name.
+- **A release build prints each violation and draws.**
+- A host that loads documents it did not write (a previewer) may ask for
+  `RuntimeConfig::with_vocabulary_policy(VocabularyPolicy::Warn)`.
+
+The same scan runs standalone, which is what a repository's CI or test
+uses:
 
 ```bash
 cargo run -p masque --bin masque-vocab -- data/ui/*.masque
 ```
 
 ```rust
-let source = std::fs::read_to_string(path)?;
-let found = masque::widget::vocabulary::scan_source(path, &source);
-assert!(found.is_empty(), "{found:#?}");   // the shape a repo's test takes
+let found = masque::widget::vocabulary::scan_sources(&[(name, source)]);
+assert!(found.is_empty(), "{found:#?}");
 ```
 
-It sees what an author literally wrote. A style map reached through a
-`let` — the idiomatic shape, because a `{` after `=>` is a block — is
-invisible to it, deliberately: guessing there is the false positive that
-gets a lint switched off.
-
-**The builder**, which cannot be fooled by that indirection:
+**The builder**, which reads the materialized map and so also sees a
+style map that arrived as a parameter or from the host:
 
 ```rust
 let config = RuntimeConfig::new().with_strict_vocabulary();
@@ -986,19 +1061,25 @@ let masque = Masque::from_source(src, config)?;
 assert!(masque.vocabulary_violations().is_empty());
 ```
 
-Off by default. Turning it on changes nothing about what is drawn — a key
-the builder ignores today goes on being ignored, it is only said out
-loud — and nothing fails: findings are collected (de-duplicated, so a
-widget rebuilt every frame is one entry) and printed once each. A UI
-language that panicked mid-frame over a style key would be worse than the
-silence it replaced.
+Off by default, and it reports without refusing: findings are collected
+(de-duplicated, so a widget rebuilt every frame is one entry) and printed
+once each. It sees only the widgets a run builds.
 
 A widget type this crate does not own is checked against nothing, because
 a host reads whatever properties it likes off its own widgets.
 
+**`states:` is checked as a style map per state**, against the states the
+widget has (`FLEX_STATES`, `TEXT_STATES`): `states.hovered` is an unknown
+state, `states.pressed.colour` an unknown style key.
+
+**A component call site is checked against its declaration** (see
+*Components*): an undeclared prop is `Kind::Key` with the nearest declared
+prop, a required prop left out is `Kind::Missing`. The scan follows the
+component's name through imports as it follows a style fragment.
+
 **Adding a key to `widget::builder` means adding it to the matching table
 in `widget::vocabulary`.** The tables mirror one `match` each; a key in
-one and not the other turns a working property into a reported violation.
+one and not the other turns a working property into a refused document.
 
 ## The startup check
 

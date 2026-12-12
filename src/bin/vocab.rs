@@ -3,9 +3,12 @@
 //!
 //! The static half of [`masque::widget::vocabulary`]: no host, no window,
 //! no host state, so it runs over a whole repository's UI in a second and
-//! names file, line and column. What it cannot see is a style map reached
-//! through a `let`; that is the builder's half, which a host turns on
-//! with `RuntimeConfig::with_strict_vocabulary`.
+//! names file, line and column. The files named are read as one
+//! document, so a style map one file binds and another reads is followed
+//! across. What it cannot see is a value it would have to run the
+//! document to know (a parameter, a host value); that is the builder's
+//! half, which a host turns on with
+//! `RuntimeConfig::with_strict_vocabulary`.
 //!
 //! ```text
 //! masque-vocab data/ui/*.masque
@@ -23,19 +26,23 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut total = 0usize;
+    // One corpus, not one file at a time: a name one file defines is
+    // followed into it from every other, the way a document's imports
+    // share its environment.
+    let mut sources = Vec::new();
     for path in &files {
-        let source = match std::fs::read_to_string(path) {
-            Ok(source) => source,
+        match std::fs::read_to_string(path) {
+            Ok(source) => sources.push((path.clone(), source)),
             Err(err) => {
                 eprintln!("{path}: {err}");
                 return ExitCode::from(2);
             }
-        };
-        for violation in masque::widget::vocabulary::scan_source(path, &source) {
-            println!("{violation}");
-            total += 1;
         }
+    }
+    let mut total = 0usize;
+    for violation in masque::widget::vocabulary::scan_sources(&sources) {
+        println!("{violation}");
+        total += 1;
     }
 
     match total {

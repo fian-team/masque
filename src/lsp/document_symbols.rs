@@ -85,9 +85,11 @@ fn symbol_from_statement(stmt: &Statement) -> Option<DocumentSymbol> {
 #[allow(deprecated)]
 fn classify_expr(expr: &Expression) -> (SymbolKind, Option<Vec<DocumentSymbol>>) {
     if let Expression::Literal(Literal::Function(func)) = expr {
+        let props = func.props.iter().flatten().map(|p| &p.name);
         let children: Vec<DocumentSymbol> = func
             .arguments
             .iter()
+            .chain(props)
             .map(|arg| DocumentSymbol {
                 name: arg.get(),
                 detail: None,

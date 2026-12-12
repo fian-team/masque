@@ -40,16 +40,16 @@ host_state {
 
 screen "title" {
   state { label: string = "" }
-  view Text { content: "title/" + label + "/" + heading }
+  view Text { text: "title/" + label + "/" + heading }
 };
 
 screen "world" {
   state { label: string = "", rows: int = 0 }
-  view Text { content: "world/" + label + "/" + rows }
+  view Text { text: "world/" + label + "/" + rows }
 };
 
 screen "journal" {
-  view Text { content: "journal/" + heading }
+  view Text { text: "journal/" + heading }
 };
 
 let main = fn () { outlet() };
@@ -64,7 +64,7 @@ fn render(rt: &mut Runtime) -> Value {
     rt.execute_module(&module).expect("execute")
 }
 
-/// The `content` of every `Text` in the tree, in tree order. Enough to
+/// The `text` of every `Text` in the tree, in tree order. Enough to
 /// say which screens rendered and what each of them could see.
 fn texts(value: &Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -76,7 +76,7 @@ fn collect_texts(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::Widget(w) => {
             if w.identifier.get() == "Text" {
-                if let Some(Value::String(s)) = w.properties.get("content") {
+                if let Some(Value::String(s)) = w.properties.get("text") {
                     out.push(s.clone());
                 }
             }
@@ -272,8 +272,8 @@ fn a_screens_private_field_is_not_a_name_anywhere_else() {
     let err = compile(
         r#"
 host_state { heading: string = "" };
-screen "world" { state { rows: int = 0 } view Text { content: "w" } };
-screen "title" { view Text { content: rows } };
+screen "world" { state { rows: int = 0 } view Text { text: "w" } };
+screen "title" { view Text { text: rows } };
 let main = fn () { outlet() };
 "#,
     )
@@ -322,8 +322,8 @@ let main = fn () { outlet() };"#
 #[test]
 fn a_duplicate_screen_id_is_rejected() {
     let tokens = Scanner::new(
-        r#"screen "title" { view Text { content: "a" } };
-screen "title" { view Text { content: "b" } };
+        r#"screen "title" { view Text { text: "a" } };
+screen "title" { view Text { text: "b" } };
 let main = fn () { outlet() };"#
             .to_string(),
     )
@@ -345,7 +345,7 @@ fn a_screen_id_may_contain_characters_an_identifier_may_not() {
     // their id rather than by index.
     let mut rt = runtime(
         r#"
-screen "map-edit" { state { n: int = 0 } view Text { content: "edit/" + n } };
+screen "map-edit" { state { n: int = 0 } view Text { text: "edit/" + n } };
 let main = fn () { outlet() };
 "#,
     );
@@ -361,7 +361,7 @@ fn a_screen_is_only_a_declaration_at_module_top_level() {
     // point: the declaration form is narrow enough that no other use of
     // the name can be mistaken for it.
     let tokens = Scanner::new(
-        r#"let main = fn () { screen "x" { view Text { content: "a" } }; };"#.to_string(),
+        r#"let main = fn () { screen "x" { view Text { text: "a" } }; };"#.to_string(),
     )
     .scan();
     assert!(
@@ -380,7 +380,7 @@ fn screen_is_still_usable_as_an_ordinary_name() {
     let mut rt = runtime(
         r#"
 host_state { screen: string = "" };
-let screen = fn (label: string) { Text { content: "in " + label } };
+let screen = fn (label: string) { Text { text: "in " + label } };
 screen "world" { view screen("world") };
 let main = fn () { outlet() };
 "#,
@@ -427,7 +427,7 @@ fn a_matching_table_and_document_validate() {
 fn a_document_with_no_screens_is_vacuously_valid() {
     // Documents that predate routing, and fragments a host mounts whole,
     // declare none — and must not be forced to.
-    let schema = schema_of(r#"let main = fn () { Text { content: "x" } };"#);
+    let schema = schema_of(r#"let main = fn () { Text { text: "x" } };"#);
     schema
         .validate_screens(&["title"])
         .expect("a screenless document must validate");
@@ -437,7 +437,7 @@ fn a_document_with_no_screens_is_vacuously_valid() {
 
 #[test]
 fn a_document_without_screens_still_compiles_and_renders() {
-    let mut rt = runtime(r#"let main = fn () { Text { content: "plain" } };"#);
+    let mut rt = runtime(r#"let main = fn () { Text { text: "plain" } };"#);
     assert_eq!(texts(&render(&mut rt)), vec!["plain"]);
 }
 
@@ -447,7 +447,7 @@ fn view_is_still_usable_as_an_ordinary_name() {
     // in every repo would be a cost the feature does not need to impose.
     let mut rt = runtime(
         r#"let view = "not a keyword";
-let main = fn () { Text { content: view } };"#,
+let main = fn () { Text { text: view } };"#,
     );
     assert_eq!(texts(&render(&mut rt)), vec!["not a keyword"]);
 }

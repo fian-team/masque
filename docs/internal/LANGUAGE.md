@@ -342,7 +342,7 @@ primary          = Integer | Float | Boolean | String
                  | Identifier ( widget | bare-ident )?
                  | map-literal
                  | array-literal
-                 | function-literal
+                 | function-literal          // fn (a: t, …) { … }  or  fn ({ p, q = default, … }) { … }
                  | match-expression
                  | for-loop-expression
                  | "(" expression ")"
@@ -357,6 +357,88 @@ postfix          = ( "." Identifier
 After `primary`, `parse_postfix` chains member access, calls, and
 index access in any combination — `arr[0].length()` parses as
 intended.
+
+**`&&` and `||` short-circuit** (2026-12-11). The right side of `a && b`
+runs only when `a` is `true`, and the right side of `a || b` only when
+`a` is `false`, so `node.navigable && node.value != ""` reads
+`node.value` only on a navigable node and a guard may protect the read it
+guards. Both operands are still booleans: a left side that is not one is
+a type error on either operator, and so is a right side that runs and is
+not one. The compiler emits the jump (`Dup`, `JumpIfFalse`) around the
+right side; `tests/language.rs`'s short-circuit tests are the guard.
+
+**Unary minus is an operator everywhere an expression is**: `-n`,
+`-(a + b)` and `translate_y: -16` all parse, so `0 - n` is never needed.
+
+### Components
+
+```
+let Button = fn ({ label, variant = "secondary", disabled = false, children = [] }) {
+  Flex { … }
+};
+
+Button { label: "Create", variant: "primary" }
+```
+
+A **component** is a `fn` whose parameter list is a single
+destructuring pattern: `{`, then props separated by commas, each an
+identifier optionally followed by `=` and a default expression, then
+`}`. Its arity is one — the props map — and the parser stores the
+pattern on `Function::props` (a `Vec<Prop { name, default }>`) with
+`arguments` left empty, because the map has no name a document can
+write. A prop named twice is a syntax error at the second one, and a
+component may take nothing beside its props.
+
+**A widget literal whose name is a binding in scope is a call to it.**
+The compiler (`Expression::Widget` in `compile_expression`) asks
+`names_a_component`: a local, an upvalue, or a top-level name the
+import pre-scan brought (`Crossing::values`). If so, the literal
+compiles as `callee`, the properties as one map, `Call(1)`; if not, it
+is a widget descriptor exactly as before. So `Flex { … }` is a widget
+and `Button { … }` is a component wherever `Button` is bound, and a
+binding shadows a built-in widget name as any binding shadows any name.
+`Button(map)` is the same call, written the other way.
+
+**The prologue binds the props as locals.** `compile_props_prologue`
+emits `CheckProps` (the map against the declaration, a constant), then
+for each prop either the passed value or, behind `HasProp` and a jump,
+its default — compiled in the component's own scope after the props
+before it are bound, so `{ size = 12, line = size * 2 }` works and a
+default may read tokens and helpers like any expression in the body.
+
+**Two checks, one rule.** The load-time scan (`widget::vocabulary`)
+resolves each component call site it can see to its declaration —
+through `let`s, member accesses and imports, as it follows a style
+fragment — and reports an undeclared prop (`Kind::Key`, with the
+nearest declared name) and a required prop left out (`Kind::Missing`)
+at the call's line, under `VocabularyPolicy` like any vocabulary
+finding. `CheckProps` repeats the check at the call for a map built at
+run time: an undeclared key is an error in a debug build and a warning
+(the key ignored) in a release build; a missing required prop is an
+error in both, because there is no value to bind.
+
+**Why this shape** (decided 2026-12-11, for the shared control library untold_lore's UI overhaul builds):
+
+- **No new keyword.** `component` would cost every document in every
+  repository that already says the word, and the error would point at
+  lines that had not changed — the measured lesson `screen` taught
+  above. `fn` already exists, and a component *is* a function.
+- **Destructuring with `=` defaults is what the reader already
+  knows.** It is a JavaScript function component's signature
+  (`function Button({ variant = "secondary", label })`), it puts each
+  default beside its name where the declaration is read, and `=` keeps
+  a default visibly distinct from the `:` of a call's props and of a
+  parameter's type annotation.
+- **The call site is the widget literal.** A component then reads
+  exactly as a built-in widget does — `Button { … }` beside
+  `Flex { … }` — and `children:` needs no new syntax: it is a prop. A
+  call through a map (`Button({ … })`) would have spelled every call
+  site with brackets the library's users would have to remember.
+- **Resolution by binding, not by capital letter.** Deciding by case
+  would make a lower-case component a widget type silently, and a
+  capitalised host widget a call. Asking what the name is bound to is
+  the question the language already answers for every other
+  identifier, and the one the load-time scan can repeat.
 
 ### Tenets
 
@@ -587,6 +669,8 @@ All `Statement` and `Expression` variants live under
   PostfixIncrement}` — see `expression.rs`.
 - `Literal::{Integer, Float, Boolean, String, Identifier, Map,
   Array, Function}` — see `literal.rs`.
+- `Function { arguments, props, … }` — see `function.rs`. `props` is
+  `Some` for a component (`fn ({ … })`, see *Components*).
 - Phase 1 typed-bindings types (`RecordDecl`, `HostStateDecl`,
   `EventsDecl`, `RecordField`, `EventVariant`) live in
   `typed_bindings.rs`.
@@ -628,6 +712,10 @@ tests.
   widget literal, and assignment by single-token lookahead. If
   an `Identifier { ... }` ever needs a different meaning, the
   whole shape needs revisiting.
+  *2026-12-11:* it gained one without a parser change — `Name { … }`
+  is a component call when `Name` is a binding — because the decision
+  is the compiler's, made by what the name is bound to, and the
+  syntax is the same either way.
 
 ### `for` in an array literal does not splice
 

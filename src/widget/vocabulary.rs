@@ -13,18 +13,24 @@
 //! This module is the vocabulary written down once, beside the code that
 //! consumes it. Two things read it:
 //!
-//! - [`scan_source`] — a parse of a `.masque` file, reporting file, line and
-//!   column. Sees only what an author literally wrote, which is most of
-//!   it, and is what a repo turns into a test over its own `.masque`.
+//! - [`scan_sources`] — a parse of a document and every file it imports,
+//!   reporting file, line and column. It follows what the source can say:
+//!   a literal style map, a `let`-bound one, a spread, a `match` arm, a
+//!   member of a map, a helper's result. **Every load runs it**
+//!   (`Runtime::from_source`, `Runtime::from_file`, so every mount and
+//!   every hot reload), over every screen the document has whether or not
+//!   anything ever draws it, and [`VocabularyPolicy`] says what a finding
+//!   does: a debug build refuses the document, a release build warns and
+//!   draws.
 //! - The widget builder, when [`RuntimeConfig::with_strict_vocabulary`]
 //!   is on. Sees the *materialized* map however it was assembled — a
-//!   `let`-bound style map, a match arm, a host-injected value — so it
-//!   cannot be fooled by indirection, at the cost of having no source
-//!   location to name.
+//!   parameter, a host-injected value — so it catches what the source
+//!   cannot say, at the cost of having no source location to name and of
+//!   seeing only the widgets a run builds. It reports and never refuses.
 //!
-//! Neither changes what is drawn. A key the runtime ignores today goes on
-//! being ignored; this says so out loud instead of leaving it to an
-//! afternoon of grepping.
+//! Neither changes what is drawn. A key the builder ignores goes on being
+//! ignored in a release build; the gate makes sure no debug build gets
+//! that far.
 //!
 //! # The rule for adding to the tables
 //!
@@ -36,9 +42,10 @@
 //! could also silence a real one.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use crate::parser::{Expression, Literal, Span};
+use crate::parser::{Expression, Span};
 use crate::runtime::value::Value;
 
 // ---------------------------------------------------------------------
@@ -62,6 +69,7 @@ pub const FLEX_PROPERTIES: &[&str] = &[
     "drag_payload",
     "drag_preview",
     "cycle",
+    "disabled",
     "drag_start",
     "exit",
     "hover_style",
@@ -73,11 +81,29 @@ pub const FLEX_PROPERTIES: &[&str] = &[
     "mouse_enter",
     "mouse_leave",
     "mouse_up",
+    "pass_through",
+    "selected",
+    "states",
     "style",
 ];
 
 /// `Text`.
-pub const TEXT_PROPERTIES: &[&str] = &["hover_style", "hover_with_parent", "style", "text"];
+pub const TEXT_PROPERTIES: &[&str] = &[
+    "disabled",
+    "hover_style",
+    "hover_with_parent",
+    "selected",
+    "states",
+    "style",
+    "text",
+];
+
+/// The states a `Flex`'s `states:` map may name, each a style map.
+pub const FLEX_STATES: &[&str] = &["disabled", "focused", "hover", "pressed", "selected"];
+
+/// The states a `Text`'s `states:` map may name. A text takes no press
+/// and no focus, so it has neither of those states.
+pub const TEXT_STATES: &[&str] = &["disabled", "hover", "selected"];
 
 /// `TextInput`.
 pub const TEXT_INPUT_PROPERTIES: &[&str] = &[
@@ -105,11 +131,13 @@ pub const GRID_PROPERTIES: &[&str] = &[
     "mouse_enter",
     "mouse_leave",
     "mouse_up",
+    "pass_through",
     "style",
 ];
 
 /// `Presence`.
-pub const PRESENCE_PROPERTIES: &[&str] = &["children", "key", "mode", "stack", "style"];
+pub const PRESENCE_PROPERTIES: &[&str] =
+    &["children", "key", "mode", "pass_through", "stack", "style"];
 
 /// `Portal`. No `style` — the portal seats its subtree, it does not paint.
 pub const PORTAL_PROPERTIES: &[&str] = &[
@@ -373,17 +401,56 @@ fn style_slots(name: &str) -> &'static [&'static str] {
 }
 
 // ---------------------------------------------------------------------
+// What a load does about it.
+// ---------------------------------------------------------------------
+
+/// What loading a document does when [`scan_sources`] finds something in
+/// it or in a file it imports.
+///
+/// The default is the build's: a debug build refuses the document, and a
+/// release build prints each violation once and draws. A word masque does
+/// not have is dropped when the widget is built, so the document parses,
+/// lays out, draws, and is wrong; refusing it where an author is working
+/// is what turns that into an error with a file and a line. A player's
+/// release build is the wrong place to refuse a screen over a style key,
+/// so there it is a warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VocabularyPolicy {
+    /// The load fails with [`RuntimeError::Vocabulary`](crate::runtime::error::RuntimeError::Vocabulary).
+    Reject,
+    /// Each violation is printed to stderr and the document loads.
+    Warn,
+}
+
+impl VocabularyPolicy {
+    /// `Reject` under `debug_assertions`, `Warn` otherwise.
+    pub fn for_this_build() -> Self {
+        match cfg!(debug_assertions) {
+            true => VocabularyPolicy::Reject,
+            false => VocabularyPolicy::Warn,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // What a violation is.
 // ---------------------------------------------------------------------
 
-/// Whether the document wrote a name the language does not have, or a
-/// value it does not have.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Whether the document wrote a name the language does not have, a value
+/// it does not have, or a widget property where a style key goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    /// A key: `on_click`, `wrap`, `font_size`.
+    /// A key: `on_click`, `wrap`, `font_size`, `padding.horizontal`.
     Key,
     /// A value in a closed set: `cross_alignment: "stretch"`.
     Value,
+    /// A widget property written inside a style map:
+    /// `style: { block_interactions: false }`. The widget reads it beside
+    /// `style`, so inside the map it is dropped.
+    Misplaced,
+    /// A component called without a prop it declares no default for:
+    /// `Button { }` where `Button` is `fn ({ label }) { … }`.
+    Missing,
 }
 
 /// Where a violation was found.
@@ -392,7 +459,7 @@ pub enum Kind {
 /// pretending otherwise would mean one of them lying. The source scan has
 /// a file and a line; the builder has the VM call path that produced the
 /// widget, which names the helper rather than the line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Site {
     Source {
         file: String,
@@ -438,8 +505,25 @@ pub struct Violation {
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let what = match self.kind {
+            Kind::Key if self.path.contains(['.', '[']) => {
+                format!("`{}` is not a key {} reads", self.path, self.widget)
+            }
             Kind::Key => format!("`{}` is not a property of {}", self.path, self.widget),
             Kind::Value => format!("`{}` on {} is not {:?}", self.path, self.widget, self.found),
+            Kind::Missing => {
+                return write!(
+                    f,
+                    "{}: {} needs the prop `{}`, which has no default",
+                    self.site, self.widget, self.found
+                )
+            }
+            Kind::Misplaced => {
+                return write!(
+                    f,
+                    "{}: `{}` is a property of {}, not a style key — write `{}` beside `style`, not inside it",
+                    self.site, self.path, self.widget, self.found
+                )
+            }
         };
         write!(f, "{}: {what}", self.site)?;
         match self.suggestion {
@@ -466,15 +550,24 @@ impl Violation {
 /// `translate_x` as to `translate_y`, and a confident wrong answer is
 /// worse than the list of what exists.
 fn nearest(found: &str, known: &'static [&'static str]) -> Option<&'static str> {
+    nearest_in(found, known.iter().copied())
+}
+
+/// [`nearest`] over names known only at run time — a component's props.
+pub fn nearest_name(found: &str, known: &[String]) -> Option<String> {
+    nearest_in(found, known.iter().map(|s| s.as_str())).map(str::to_string)
+}
+
+fn nearest_in<'k>(found: &str, known: impl IntoIterator<Item = &'k str>) -> Option<&'k str> {
     let lower = found.to_lowercase();
-    let mut best: Option<(usize, &'static str)> = None;
+    let mut best: Option<(usize, &'k str)> = None;
     let mut tied = false;
     for candidate in known {
-        let score = if *candidate == lower {
+        let score = if candidate == lower {
             0
-        } else if candidate.ends_with(&lower) || lower.ends_with(*candidate) {
+        } else if candidate.ends_with(&lower) || lower.ends_with(candidate) {
             1
-        } else if candidate.contains(&lower) || lower.contains(*candidate) {
+        } else if candidate.contains(&lower) || lower.contains(candidate) {
             2
         } else {
             let d = edit_distance(&lower, candidate);
@@ -519,55 +612,68 @@ fn edit_distance(a: &str, b: &str) -> usize {
 // The thing being checked.
 // ---------------------------------------------------------------------
 
+/// Where a key was written: its span, and the file the span is in. A
+/// style map assembled from a spread can hold keys from several files.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    span: Span,
+    file: &'a str,
+}
+
+/// One key of a map, with where it was written.
+struct Entry<'a> {
+    key: &'a str,
+    at: At<'a>,
+    value: Node<'a>,
+}
+
 /// A value flattened to what the vocabulary needs to know about it.
 ///
 /// One shape, so one checker serves both a parsed `Expression` (which has
 /// spans and may be dynamic) and a runtime `Value` (which has neither
 /// spans nor anything dynamic left). [`Node::Opaque`] is the honest
-/// answer for anything the checker cannot see into — a closure, a widget,
-/// a computed expression — and it is checked against nothing.
+/// answer for anything the checker cannot see into — a parameter, a host
+/// value, a computed expression — and it is checked against nothing.
 enum Node<'a> {
     Str(&'a str),
-    Map(Vec<(&'a str, Span, Node<'a>)>),
+    Map(Vec<Entry<'a>>),
     /// An array literal: a list of shadow layers, a gradient's stops.
     List(Vec<Node<'a>>),
+    /// One of several values: the arms of a `match`, or a name some
+    /// other file also defines. Each is checked, because each is a value
+    /// the slot can hold.
+    Any(Vec<Node<'a>>),
     Opaque,
 }
 
 impl<'a> Node<'a> {
-    fn as_str(&self) -> Option<&'a str> {
-        match self {
-            Node::Str(s) => Some(s),
-            _ => None,
+    /// Every value this node can be, with [`Node::Any`] flattened away.
+    /// Every check below reads its node through this.
+    fn each(&self) -> Vec<&Node<'a>> {
+        fn into<'n, 'a>(node: &'n Node<'a>, out: &mut Vec<&'n Node<'a>>) {
+            match node {
+                Node::Any(alternatives) => {
+                    for alternative in alternatives {
+                        into(alternative, out);
+                    }
+                }
+                other => out.push(other),
+            }
         }
+        let mut out = Vec::new();
+        into(self, &mut out);
+        out
     }
 
-    fn as_map(&self) -> Option<&[(&'a str, Span, Node<'a>)]> {
-        match self {
-            Node::Map(entries) => Some(entries),
-            _ => None,
-        }
-    }
-}
-
-/// Lower a parsed expression into what the checker reads. Anything that
-/// is not a literal string or a literal map is [`Node::Opaque`] — the
-/// static scan sees only what the author wrote down, and the builder scan
-/// is what covers the rest.
-fn node_from_expression(expr: &Expression) -> Node<'_> {
-    match expr {
-        Expression::Literal(Literal::String(s, _)) => Node::Str(s),
-        Expression::Literal(Literal::Map(map)) => Node::Map(
-            map.properties
-                .iter()
-                .map(|(key, value)| (key.as_str(), key.span, node_from_expression(value)))
-                .collect(),
-        ),
-        Expression::Literal(Literal::Array(array)) => {
-            Node::List(array.elements.iter().map(node_from_expression).collect())
-        }
-        Expression::Grouping(g) => node_from_expression(&g.value),
-        _ => Node::Opaque,
+    fn entries(&self) -> Vec<&Entry<'a>> {
+        self.each()
+            .into_iter()
+            .filter_map(|n| match n {
+                Node::Map(entries) => Some(entries.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
     }
 }
 
@@ -576,11 +682,366 @@ fn node_from_value(value: &Value) -> Node<'_> {
         Value::String(s) => Node::Str(s),
         Value::Map(map) => Node::Map(
             map.iter()
-                .map(|(key, value)| (key.as_str(), Span::zero(), node_from_value(value)))
+                .map(|(key, value)| Entry {
+                    key: key.as_str(),
+                    at: At {
+                        span: Span::zero(),
+                        file: "",
+                    },
+                    value: node_from_value(value),
+                })
                 .collect(),
         ),
         Value::Array(items) => Node::List(items.iter().map(node_from_value).collect()),
         _ => Node::Opaque,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Reading a name back to what it was bound to.
+// ---------------------------------------------------------------------
+
+/// What a name in scope is bound to.
+#[derive(Clone, Copy)]
+enum Binding<'a> {
+    /// A `let`, with the file it was written in.
+    Value(&'a str, &'a Expression),
+    /// A parameter, a loop variable or a `state`: nothing a reader of the
+    /// source can know. It shadows whatever is further out.
+    Opaque,
+}
+
+type Scope<'a> = Rc<HashMap<&'a str, Binding<'a>>>;
+
+/// How many names, calls and member accesses one value may be followed
+/// through before the scan gives up and calls it opaque. A recursive
+/// helper would otherwise never finish.
+const FUEL: u8 = 12;
+
+/// The documents being scanned, parsed, and every top-level `let` in
+/// them.
+///
+/// A document's imports run in its environment, so a name one file
+/// defines at its top level is a name every file of the document may
+/// read. A file's own definition of a name comes first; another file's
+/// is consulted only when the reading file has none.
+struct Corpus<'a> {
+    /// Each file's top-level scope, by file.
+    tops: HashMap<&'a str, Scope<'a>>,
+    /// Top-level names, to the files defining them.
+    globals: HashMap<&'a str, Vec<&'a str>>,
+}
+
+fn scope_of_block<'a>(
+    file: &'a str,
+    block: &'a crate::parser::Block,
+) -> HashMap<&'a str, Binding<'a>> {
+    use crate::parser::Statement as S;
+    let mut scope = HashMap::new();
+    for statement in &block.statement_list {
+        match statement {
+            S::Declare(s) => {
+                scope.insert(s.identifier.as_str(), Binding::Value(file, &s.value));
+            }
+            S::DeclareState(s) => {
+                scope.insert(s.identifier.as_str(), Binding::Opaque);
+            }
+            _ => {}
+        }
+    }
+    scope
+}
+
+fn scope_of_params<'a>(function: &'a crate::parser::Function) -> Scope<'a> {
+    // A component's props are its parameters, as far as a reader of the
+    // source can know: a call site decides them.
+    let props = function.props.iter().flatten().map(|p| p.name.as_str());
+    Rc::new(
+        function
+            .arguments
+            .iter()
+            .map(|a| a.as_str())
+            .chain(props)
+            .map(|name| (name, Binding::Opaque))
+            .collect(),
+    )
+}
+
+/// The expressions a function's body can answer: each `return`, the
+/// trailing expression included, at the top of the body or one
+/// conditional down.
+fn results_of<'a>(block: &'a crate::parser::Block, out: &mut Vec<&'a Expression>) {
+    use crate::parser::Statement as S;
+    for statement in &block.statement_list {
+        match statement {
+            S::Return(r) => {
+                if let Some(value) = &r.value {
+                    out.push(value);
+                }
+            }
+            S::Conditional(c) => {
+                for (_, branch) in &c.branches {
+                    results_of(branch, out);
+                }
+                if let Some(branch) = &c.else_block {
+                    results_of(branch, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The value a block evaluates to when it is a `match` arm: its trailing
+/// expression.
+fn tail_of(block: &crate::parser::Block) -> Option<&Expression> {
+    use crate::parser::Statement as S;
+    match block.statement_list.last()? {
+        S::Return(r) => r.value.as_ref(),
+        S::Expression(e) => Some(&e.value),
+        _ => None,
+    }
+}
+
+impl<'a> Corpus<'a> {
+    fn new(files: &'a [(String, crate::parser::Function)]) -> Self {
+        let mut tops = HashMap::new();
+        let mut globals: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        for (file, module) in files {
+            let scope = scope_of_block(file, &module.body);
+            for name in scope.keys() {
+                globals.entry(*name).or_default().push(file.as_str());
+            }
+            tops.insert(file.as_str(), Rc::new(scope));
+        }
+        Self { tops, globals }
+    }
+
+    /// Every binding `name` can have from inside `scopes`, with the scopes
+    /// its definition reads names from.
+    fn bindings(&self, name: &str, scopes: &[Scope<'a>]) -> Vec<(Binding<'a>, Vec<Scope<'a>>)> {
+        for depth in (0..scopes.len()).rev() {
+            if let Some(binding) = scopes[depth].get(name) {
+                return vec![(*binding, scopes[..=depth].to_vec())];
+            }
+        }
+        self.globals
+            .get(name)
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|file| {
+                        let top = self.tops.get(file)?;
+                        let binding = *top.get(name)?;
+                        Some((binding, vec![top.clone()]))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Follow `expr` through names, calls of known functions, member
+    /// accesses into known maps and `match` arms, and hand every
+    /// expression it can end at to `f`, with the file it is written in
+    /// and the scopes it reads names from. What it cannot follow it hands
+    /// over as it is, and [`Self::lower`] calls that opaque.
+    fn resolve(
+        &self,
+        expr: &'a Expression,
+        file: &'a str,
+        scopes: &[Scope<'a>],
+        fuel: u8,
+        f: &mut dyn FnMut(&'a Expression, &'a str, &[Scope<'a>]),
+    ) {
+        use crate::parser::Literal as L;
+        use Expression as E;
+        if fuel == 0 {
+            return f(expr, file, scopes);
+        }
+        match expr {
+            E::Grouping(g) => self.resolve(&g.value, file, scopes, fuel, f),
+            E::Literal(L::Identifier(name)) => {
+                let bindings = self.bindings(name.as_str(), scopes);
+                if bindings.is_empty() {
+                    return f(expr, file, scopes);
+                }
+                for (binding, at) in bindings {
+                    match binding {
+                        Binding::Value(def_file, value) => {
+                            self.resolve(value, def_file, &at, fuel - 1, f)
+                        }
+                        Binding::Opaque => f(expr, file, scopes),
+                    }
+                }
+            }
+            E::Match(m) => {
+                for (_, arm) in &m.arms {
+                    if let Some(tail) = tail_of(arm) {
+                        self.resolve(tail, file, scopes, fuel - 1, f);
+                    }
+                }
+            }
+            E::Call(call) => {
+                let mut functions = Vec::new();
+                self.resolve(
+                    &call.callee,
+                    file,
+                    scopes,
+                    fuel - 1,
+                    &mut |callee, at_file, at| match callee {
+                        E::Literal(L::Function(function)) => {
+                            functions.push((function, at_file, at.to_vec()))
+                        }
+                        _ => {}
+                    },
+                );
+                if functions.is_empty() {
+                    return f(expr, file, scopes);
+                }
+                for (function, def_file, mut at) in functions {
+                    at.push(scope_of_params(function));
+                    at.push(Rc::new(scope_of_block(def_file, &function.body)));
+                    let mut results = Vec::new();
+                    results_of(&function.body, &mut results);
+                    for result in results {
+                        self.resolve(result, def_file, &at, fuel - 1, f);
+                    }
+                }
+            }
+            E::MemberAccess(access) => {
+                let property = access.property.as_str();
+                let mut found = false;
+                self.resolve(
+                    &access.object,
+                    file,
+                    scopes,
+                    fuel - 1,
+                    &mut |object, at_file, at| {
+                        if let E::Literal(L::Map(map)) = object {
+                            self.member(map, property, at_file, at, fuel - 1, &mut |v, vf, vs| {
+                                found = true;
+                                f(v, vf, vs)
+                            });
+                        }
+                    },
+                );
+                if !found {
+                    f(expr, file, scopes)
+                }
+            }
+            _ => f(expr, file, scopes),
+        }
+    }
+
+    /// `map.property`: the entry written in the literal, or failing that
+    /// the entry a spread into it carries.
+    fn member(
+        &self,
+        map: &'a crate::parser::Map,
+        property: &str,
+        file: &'a str,
+        scopes: &[Scope<'a>],
+        fuel: u8,
+        f: &mut dyn FnMut(&'a Expression, &'a str, &[Scope<'a>]),
+    ) {
+        use crate::parser::Literal as L;
+        if let Some((_, value)) = map
+            .properties
+            .iter()
+            .rev()
+            .find(|(k, _)| k.as_str() == property)
+        {
+            return self.resolve(value, file, scopes, fuel, f);
+        }
+        if fuel == 0 {
+            return;
+        }
+        for (_, spread) in &map.spreads {
+            self.resolve(spread, file, scopes, fuel - 1, &mut |base, at_file, at| {
+                if let Expression::Literal(L::Map(inner)) = base {
+                    self.member(inner, property, at_file, at, fuel - 1, f);
+                }
+            });
+        }
+    }
+
+    /// What `expr` is, as far as the source says.
+    fn lower(
+        &self,
+        expr: &'a Expression,
+        file: &'a str,
+        scopes: &[Scope<'a>],
+        fuel: u8,
+    ) -> Node<'a> {
+        let mut alternatives = Vec::new();
+        self.resolve(expr, file, scopes, fuel, &mut |end, at_file, at| {
+            alternatives.push(self.lower_end(end, at_file, at, fuel.saturating_sub(1)));
+        });
+        match alternatives.len() {
+            0 => Node::Opaque,
+            1 => alternatives.pop().unwrap_or(Node::Opaque),
+            _ => Node::Any(alternatives),
+        }
+    }
+
+    fn lower_end(
+        &self,
+        expr: &'a Expression,
+        file: &'a str,
+        scopes: &[Scope<'a>],
+        fuel: u8,
+    ) -> Node<'a> {
+        use crate::parser::Literal as L;
+        match expr {
+            Expression::Literal(L::String(s, _)) => Node::Str(s),
+            Expression::Literal(L::Map(map)) => {
+                let mut entries = Vec::new();
+                // Every key the map is made of is a key somebody wrote, so a
+                // spread's keys are checked as this map's, at the line they
+                // were written on. Order does not matter to a check.
+                if fuel > 0 {
+                    for (_, spread) in &map.spreads {
+                        let base = self.lower(spread, file, scopes, fuel - 1);
+                        collect_entries(base, &mut entries);
+                    }
+                }
+                for (key, value) in &map.properties {
+                    entries.push(Entry {
+                        key: key.as_str(),
+                        at: At {
+                            span: key.span,
+                            file,
+                        },
+                        value: match fuel {
+                            0 => Node::Opaque,
+                            _ => self.lower(value, file, scopes, fuel - 1),
+                        },
+                    });
+                }
+                Node::Map(entries)
+            }
+            Expression::Literal(L::Array(array)) if fuel > 0 => Node::List(
+                array
+                    .elements
+                    .iter()
+                    .map(|e| self.lower(e, file, scopes, fuel - 1))
+                    .collect(),
+            ),
+            _ => Node::Opaque,
+        }
+    }
+}
+
+/// A spread's entries, moved into the map it spreads into.
+fn collect_entries<'a>(node: Node<'a>, out: &mut Vec<Entry<'a>>) {
+    match node {
+        Node::Map(entries) => out.extend(entries),
+        Node::Any(alternatives) => {
+            for alternative in alternatives {
+                collect_entries(alternative, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -595,19 +1056,19 @@ struct Check<'a> {
 }
 
 enum Origin<'a> {
-    /// A parsed file: spans mean something.
-    Source(&'a str),
+    /// A parsed file: spans mean something, and each key carries its file.
+    Source,
     /// A built widget: the VM call path is all there is.
     Built(&'a str),
 }
 
 impl<'a> Check<'a> {
-    fn site(&self, span: Span) -> Site {
+    fn site(&self, at: At) -> Site {
         match self.origin {
-            Origin::Source(file) => Site::Source {
-                file: file.to_string(),
-                line: span.start_line,
-                column: span.start_column,
+            Origin::Source => Site::Source {
+                file: at.file.to_string(),
+                line: at.span.start_line,
+                column: at.span.start_column,
             },
             Origin::Built(path) => Site::Built {
                 path: path.to_string(),
@@ -615,30 +1076,31 @@ impl<'a> Check<'a> {
         }
     }
 
-    fn key(&mut self, span: Span, path: String, found: &str, known: &'static [&'static str]) {
-        let site = self.site(span);
+    fn push(
+        &mut self,
+        at: At,
+        path: String,
+        kind: Kind,
+        found: &str,
+        known: &'static [&'static str],
+    ) {
+        let site = self.site(at);
         self.out.push(Violation {
             site,
             widget: self.widget.clone(),
             path,
-            kind: Kind::Key,
+            kind,
             found: found.to_string(),
             known,
-            suggestion: nearest(found, known),
+            suggestion: match kind {
+                Kind::Misplaced | Kind::Missing => None,
+                _ => nearest(found, known),
+            },
         });
     }
 
-    fn value(&mut self, span: Span, path: String, found: &str, known: &'static [&'static str]) {
-        let site = self.site(span);
-        self.out.push(Violation {
-            site,
-            widget: self.widget.clone(),
-            path,
-            kind: Kind::Value,
-            found: found.to_string(),
-            known,
-            suggestion: nearest(found, known),
-        });
+    fn key(&mut self, at: At, path: String, found: &str, known: &'static [&'static str]) {
+        self.push(at, path, Kind::Key, found, known);
     }
 
     /// A string value in a closed set. `fold` mirrors whether the builder
@@ -646,285 +1108,251 @@ impl<'a> Check<'a> {
     /// is silently wrong and saying so is a true positive.
     fn enum_value(
         &mut self,
-        span: Span,
+        at: At,
         path: &str,
         node: &Node,
         known: &'static [&'static str],
         fold: bool,
     ) {
-        let Some(found) = node.as_str() else {
-            return;
-        };
-        let probe = if fold {
-            found.to_lowercase()
-        } else {
-            found.to_string()
-        };
-        if !known.contains(&probe.as_str()) {
-            self.value(span, path.to_string(), found, known);
+        for n in node.each() {
+            let Node::Str(found) = n else {
+                continue;
+            };
+            let probe = if fold {
+                found.to_lowercase()
+            } else {
+                found.to_string()
+            };
+            if !known.contains(&probe.as_str()) {
+                self.push(at, path.to_string(), Kind::Value, found, known);
+            }
         }
     }
 
     /// Every key of a map against a flat set, with no descent.
     fn map_keys(&mut self, path: &str, node: &Node, known: &'static [&'static str]) {
-        let Some(entries) = node.as_map() else {
-            return;
-        };
-        for (key, span, _) in entries {
-            if !known.contains(key) {
-                self.key(*span, format!("{path}.{key}"), key, known);
+        for entry in node.entries() {
+            if !known.contains(&entry.key) {
+                self.key(entry.at, format!("{path}.{}", entry.key), entry.key, known);
             }
         }
     }
 
-    fn size(&mut self, span: Span, path: &str, node: &Node) {
-        match node {
-            Node::Str(_) => self.enum_value(span, path, node, SIZES, true),
-            Node::Map(_) => self.map_keys(path, node, GROW_KEYS),
-            Node::List(_) | Node::Opaque => {}
-        }
+    fn size(&mut self, at: At, path: &str, node: &Node) {
+        self.enum_value(at, path, node, SIZES, true);
+        self.map_keys(path, node, GROW_KEYS);
     }
 
     fn border(&mut self, path: &str, node: &Node) {
-        let Some(entries) = node.as_map() else {
-            return;
-        };
-        let uniform = entries
-            .iter()
-            .any(|(k, _, _)| matches!(*k, "width" | "color" | "style"));
-        for (key, span, value) in entries {
-            let child = format!("{path}.{key}");
-            match (*key, uniform) {
-                ("width", _) => {}
-                ("color", _) => self.map_keys(&child, value, COLOR_KEYS),
-                ("style", _) => self.enum_value(*span, &child, value, BORDER_STYLES, true),
-                ("gradient", _) => self.gradient(*span, &child, value),
-                ("top" | "right" | "bottom" | "left", false) => self.border_side(&child, value),
-                _ => self.key(*span, child, key, BORDER_KEYS),
+        for n in node.each() {
+            let entries = n.entries();
+            let uniform = entries
+                .iter()
+                .any(|e| matches!(e.key, "width" | "color" | "style"));
+            for entry in entries {
+                let child = format!("{path}.{}", entry.key);
+                match (entry.key, uniform) {
+                    ("width", _) => {}
+                    ("color", _) => self.map_keys(&child, &entry.value, COLOR_KEYS),
+                    ("style", _) => {
+                        self.enum_value(entry.at, &child, &entry.value, BORDER_STYLES, true)
+                    }
+                    ("gradient", _) => self.gradient(&child, &entry.value),
+                    ("top" | "right" | "bottom" | "left", false) => {
+                        self.border_side(&child, &entry.value)
+                    }
+                    _ => self.key(entry.at, child, entry.key, BORDER_KEYS),
+                }
             }
         }
     }
 
     fn border_side(&mut self, path: &str, node: &Node) {
-        let Some(entries) = node.as_map() else {
-            return;
-        };
-        for (key, span, value) in entries {
-            let child = format!("{path}.{key}");
-            match *key {
+        for entry in node.entries() {
+            let child = format!("{path}.{}", entry.key);
+            match entry.key {
                 "width" => {}
-                "color" => self.map_keys(&child, value, COLOR_KEYS),
-                "style" => self.enum_value(*span, &child, value, BORDER_STYLES, true),
-                _ => self.key(*span, child, key, BORDER_SIDE_KEYS),
+                "color" => self.map_keys(&child, &entry.value, COLOR_KEYS),
+                "style" => self.enum_value(entry.at, &child, &entry.value, BORDER_STYLES, true),
+                _ => self.key(entry.at, child, entry.key, BORDER_SIDE_KEYS),
             }
         }
     }
 
-    fn transition(&mut self, span: Span, path: &str, node: &Node) {
-        match node {
-            Node::Str(_) => self.enum_value(span, path, node, SPRINGS, false),
-            Node::Map(entries) => {
-                for (key, span, value) in entries {
-                    let child = format!("{path}.{key}");
-                    if !TRANSITION_KEYS.contains(key) {
-                        self.key(*span, child, key, TRANSITION_KEYS);
-                        continue;
-                    }
-                    match value {
-                        Node::Str(_) => self.enum_value(*span, &child, value, SPRINGS, false),
-                        Node::Map(_) => self.map_keys(&child, value, SPRING_KEYS),
-                        Node::List(_) | Node::Opaque => {}
-                    }
-                }
+    /// A `transition:` value: one spring for everything, or a map from
+    /// animated property to its spring. `keys` is what the widget
+    /// animates.
+    fn transition(&mut self, at: At, path: &str, node: &Node, keys: &'static [&'static str]) {
+        self.enum_value(at, path, node, SPRINGS, false);
+        for entry in node.entries() {
+            let child = format!("{path}.{}", entry.key);
+            if !keys.contains(&entry.key) {
+                self.key(entry.at, child, entry.key, keys);
+                continue;
             }
-            Node::List(_) | Node::Opaque => {}
+            self.enum_value(entry.at, &child, &entry.value, SPRINGS, false);
+            self.map_keys(&child, &entry.value, SPRING_KEYS);
         }
     }
 
-    fn position(&mut self, span: Span, path: &str, node: &Node) {
-        match node {
-            Node::Str(_) => self.enum_value(span, path, node, &["static"], false),
-            Node::Map(entries) => {
-                for (key, span, value) in entries {
-                    let child = format!("{path}.{key}");
-                    match *key {
-                        "type" => self.enum_value(*span, &child, value, POSITION_KINDS, false),
-                        "x" | "y" => {}
-                        _ => self.key(*span, child, key, POSITION_KEYS),
-                    }
-                }
+    fn position(&mut self, at: At, path: &str, node: &Node) {
+        self.enum_value(at, path, node, &["static"], false);
+        for entry in node.entries() {
+            let child = format!("{path}.{}", entry.key);
+            match entry.key {
+                "type" => self.enum_value(entry.at, &child, &entry.value, POSITION_KINDS, false),
+                "x" | "y" => {}
+                _ => self.key(entry.at, child, entry.key, POSITION_KEYS),
             }
-            Node::List(_) | Node::Opaque => {}
         }
+    }
+
+    /// One shadow layer: its keys, and its colour's.
+    fn shadow_layer(&mut self, path: &str, node: &Node, known: &'static [&'static str]) {
+        self.map_keys(path, node, known);
+        self.descend_color(path, node);
     }
 
     /// One entry of a flex style map. Mirrors
     /// `apply_flex_style_from_map` arm for arm.
-    fn flex_style_entry(&mut self, path: &str, key: &str, span: Span, value: &Node) {
+    fn flex_style_entry(&mut self, path: &str, key: &str, at: At, value: &Node) {
         match key {
-            "direction" => self.enum_value(span, path, value, DIRECTIONS, true),
+            "direction" => self.enum_value(at, path, value, DIRECTIONS, true),
             "main_alignment" | "cross_alignment" => {
-                self.enum_value(span, path, value, ALIGNMENTS, true)
+                self.enum_value(at, path, value, ALIGNMENTS, true)
             }
-            "width" | "height" => self.size(span, path, value),
-            "flex_wrap" => self.enum_value(span, path, value, WRAPS, false),
+            "width" | "height" => self.size(at, path, value),
+            "flex_wrap" => self.enum_value(at, path, value, WRAPS, false),
             "padding" | "margin" => self.map_keys(path, value, SPACING_KEYS),
             "background_color" => self.map_keys(path, value, COLOR_KEYS),
             "border" => self.border(path, value),
             "corner_radius" | "corner_chamfer" => self.map_keys(path, value, CORNER_KEYS),
-            "inner_glow" => {
-                self.map_keys(path, value, INNER_GLOW_KEYS);
-                self.descend_color(path, value);
-            }
+            "inner_glow" => self.shadow_layer(path, value, INNER_GLOW_KEYS),
             // One layer, or a list of them.
-            "shadow" => match value {
-                Node::List(layers) => {
-                    for (i, layer) in layers.iter().enumerate() {
-                        let child = format!("{path}[{i}]");
-                        self.map_keys(&child, layer, BOX_SHADOW_KEYS);
-                        self.descend_color(&child, layer);
+            "shadow" => {
+                for n in value.each() {
+                    match n {
+                        Node::List(layers) => {
+                            for (i, layer) in layers.iter().enumerate() {
+                                self.shadow_layer(&format!("{path}[{i}]"), layer, BOX_SHADOW_KEYS);
+                            }
+                        }
+                        other => self.shadow_layer(path, other, BOX_SHADOW_KEYS),
                     }
                 }
-                _ => {
-                    self.map_keys(path, value, BOX_SHADOW_KEYS);
-                    self.descend_color(path, value);
-                }
-            },
-            "background_gradient" => self.gradient(span, path, value),
+            }
+            "background_gradient" => self.gradient(path, value),
             "tilt" => self.map_keys(path, value, TILT_KEYS),
-            "position" => self.position(span, path, value),
-            "overflow" => self.enum_value(span, path, value, OVERFLOWS, false),
-            "cursor" => self.enum_value(span, path, value, CURSOR_ROLES, false),
+            "position" => self.position(at, path, value),
+            "overflow" => self.enum_value(at, path, value, OVERFLOWS, false),
+            "cursor" => self.enum_value(at, path, value, CURSOR_ROLES, false),
             "transform" => self.map_keys(path, value, TRANSFORM_KEYS),
-            "transform_origin" => match value {
-                Node::Str(_) => self.enum_value(span, path, value, TRANSFORM_ORIGINS, false),
-                _ => self.map_keys(path, value, ANCHOR_OFFSET_KEYS),
-            },
+            "transform_origin" => {
+                self.enum_value(at, path, value, TRANSFORM_ORIGINS, false);
+                self.map_keys(path, value, ANCHOR_OFFSET_KEYS);
+            }
             "backdrop_filter" => self.map_keys(path, value, BACKDROP_FILTER_KEYS),
-            "transition" => self.transition(span, path, value),
+            "transition" => self.transition(at, path, value, TRANSITION_KEYS),
             "stagger" => {
                 self.map_keys(path, value, STAGGER_KEYS);
-                if let Some(entries) = value.as_map() {
-                    for (k, s, v) in entries {
-                        if *k == "exit_order" {
-                            self.enum_value(*s, &format!("{path}.{k}"), v, STAGGER_ORDERS, false);
-                        }
+                for entry in value.entries() {
+                    if entry.key == "exit_order" {
+                        self.enum_value(
+                            entry.at,
+                            &format!("{path}.exit_order"),
+                            &entry.value,
+                            STAGGER_ORDERS,
+                            false,
+                        );
                     }
                 }
             }
-            // gap, background_image, scroll_follow_end, opacity: no closed
-            // vocabulary below them.
+            // gap, background_image, scroll_follow_end, opacity, max_width,
+            // max_height: no closed vocabulary below them.
             _ => {}
         }
     }
 
     /// One entry of a text style map. Mirrors
     /// `apply_text_style_from_map`.
-    fn text_style_entry(&mut self, path: &str, key: &str, span: Span, value: &Node) {
+    fn text_style_entry(&mut self, path: &str, key: &str, at: At, value: &Node) {
         match key {
             "color" => self.map_keys(path, value, COLOR_KEYS),
-            "align" => self.enum_value(span, path, value, TEXT_ALIGNS, true),
-            "weight" => self.enum_value(span, path, value, FONT_WEIGHTS, true),
-            "decoration" => self.enum_value(span, path, value, DECORATIONS, true),
-            "width" | "height" => self.size(span, path, value),
-            "outline" => {
-                self.map_keys(path, value, OUTLINE_KEYS);
-                self.descend_color(path, value);
-            }
-            "shadow" => {
-                self.map_keys(path, value, SHADOW_KEYS);
-                self.descend_color(path, value);
-            }
-            "transition" => self.text_transition(span, path, value),
+            "align" => self.enum_value(at, path, value, TEXT_ALIGNS, true),
+            "weight" => self.enum_value(at, path, value, FONT_WEIGHTS, true),
+            "decoration" => self.enum_value(at, path, value, DECORATIONS, true),
+            "width" | "height" => self.size(at, path, value),
+            "outline" => self.shadow_layer(path, value, OUTLINE_KEYS),
+            "shadow" => self.shadow_layer(path, value, SHADOW_KEYS),
+            "transition" => self.transition(at, path, value, TEXT_TRANSITION_KEYS),
             _ => {}
         }
     }
 
-    fn text_transition(&mut self, span: Span, path: &str, node: &Node) {
-        match node {
-            Node::Str(_) => self.enum_value(span, path, node, SPRINGS, false),
-            Node::Map(entries) => {
-                for (key, span, value) in entries {
-                    let child = format!("{path}.{key}");
-                    if !TEXT_TRANSITION_KEYS.contains(key) {
-                        self.key(*span, child, key, TEXT_TRANSITION_KEYS);
-                        continue;
-                    }
-                    match value {
-                        Node::Str(_) => self.enum_value(*span, &child, value, SPRINGS, false),
-                        Node::Map(_) => self.map_keys(&child, value, SPRING_KEYS),
-                        Node::List(_) | Node::Opaque => {}
-                    }
-                }
-            }
-            Node::List(_) | Node::Opaque => {}
-        }
-    }
-
     /// A gradient map: its keys, its `kind`, its `center`, each stop.
-    fn gradient(&mut self, _span: Span, path: &str, node: &Node) {
-        let Some(entries) = node.as_map() else {
-            return;
-        };
-        for (key, span, value) in entries {
-            let child = format!("{path}.{key}");
-            match *key {
-                "kind" => self.enum_value(*span, &child, value, GRADIENT_KINDS, false),
-                "center" => self.map_keys(&child, value, ANCHOR_OFFSET_KEYS),
+    fn gradient(&mut self, path: &str, node: &Node) {
+        for entry in node.entries() {
+            let child = format!("{path}.{}", entry.key);
+            match entry.key {
+                "kind" => self.enum_value(entry.at, &child, &entry.value, GRADIENT_KINDS, false),
+                "center" => self.map_keys(&child, &entry.value, ANCHOR_OFFSET_KEYS),
                 "stops" => {
-                    if let Node::List(stops) = value {
-                        for (i, stop) in stops.iter().enumerate() {
-                            let at = format!("{child}[{i}]");
-                            self.map_keys(&at, stop, GRADIENT_STOP_KEYS);
-                            self.descend_color(&at, stop);
+                    for n in entry.value.each() {
+                        if let Node::List(stops) = n {
+                            for (i, stop) in stops.iter().enumerate() {
+                                self.shadow_layer(
+                                    &format!("{child}[{i}]"),
+                                    stop,
+                                    GRADIENT_STOP_KEYS,
+                                );
+                            }
                         }
                     }
                 }
                 "angle" | "spin" => {}
-                _ => self.key(*span, child, key, GRADIENT_KEYS),
+                _ => self.key(entry.at, child, entry.key, GRADIENT_KEYS),
             }
         }
     }
 
     /// A `cycle:` map: `period`, and a peak of opacity and transform.
     fn cycle(&mut self, path: &str, node: &Node) {
-        let Some(entries) = node.as_map() else {
-            return;
-        };
-        for (key, span, value) in entries {
-            let child = format!("{path}.{key}");
-            match *key {
+        for entry in node.entries() {
+            let child = format!("{path}.{}", entry.key);
+            match entry.key {
                 "period" => {}
                 "to" => {
-                    self.map_keys(&child, value, CYCLE_PEAK_KEYS);
-                    if let Some(peak) = value.as_map() {
-                        for (k, _, v) in peak {
-                            if *k == "transform" {
-                                self.map_keys(&format!("{child}.{k}"), v, TRANSFORM_KEYS);
-                            }
+                    self.map_keys(&child, &entry.value, CYCLE_PEAK_KEYS);
+                    for peak in entry.value.entries() {
+                        if peak.key == "transform" {
+                            self.map_keys(
+                                &format!("{child}.transform"),
+                                &peak.value,
+                                TRANSFORM_KEYS,
+                            );
                         }
                     }
                 }
-                _ => self.key(*span, child, key, CYCLE_KEYS),
+                _ => self.key(entry.at, child, entry.key, CYCLE_KEYS),
             }
         }
     }
 
     fn descend_color(&mut self, path: &str, node: &Node) {
-        let Some(entries) = node.as_map() else {
-            return;
-        };
-        for (key, _, value) in entries {
-            if *key == "color" {
-                self.map_keys(&format!("{path}.{key}"), value, COLOR_KEYS);
+        for entry in node.entries() {
+            if entry.key == "color" {
+                self.map_keys(&format!("{path}.color"), &entry.value, COLOR_KEYS);
             }
         }
     }
 
-    fn style_map(&mut self, slot: &str, kind: StyleKind, node: &Node) {
-        let Some(entries) = node.as_map() else {
-            return;
-        };
+    fn style_map(
+        &mut self,
+        slot: &str,
+        kind: StyleKind,
+        properties: &'static [&'static str],
+        node: &Node,
+    ) {
         let known: &'static [&'static str] = match kind {
             StyleKind::Flex => FLEX_STYLE_KEYS,
             StyleKind::Text => TEXT_STYLE_KEYS,
@@ -934,11 +1362,12 @@ impl<'a> Check<'a> {
             StyleKind::FlexAndText => FLEX_STYLE_KEYS,
             StyleKind::None => return,
         };
-        for (key, span, value) in entries {
+        for entry in node.entries() {
+            let key = entry.key;
             let path = format!("{slot}.{key}");
-            let in_flex = FLEX_STYLE_KEYS.contains(key);
-            let in_text = TEXT_STYLE_KEYS.contains(key);
-            let in_grid = GRID_STYLE_KEYS.contains(key);
+            let in_flex = FLEX_STYLE_KEYS.contains(&key);
+            let in_text = TEXT_STYLE_KEYS.contains(&key);
+            let in_grid = GRID_STYLE_KEYS.contains(&key);
             let recognised = match kind {
                 StyleKind::Flex => in_flex,
                 StyleKind::Text => in_text,
@@ -947,34 +1376,36 @@ impl<'a> Check<'a> {
                 StyleKind::None => false,
             };
             if !recognised {
-                self.key(*span, path, key, known);
+                // A property the widget reads beside `style` is the
+                // likeliest thing to find inside it, and the most
+                // misleading to call unknown: it *is* a word masque has.
+                if properties.contains(&key) && !style_slots(&self.widget).contains(&key) {
+                    self.push(entry.at, path, Kind::Misplaced, key, properties);
+                } else {
+                    self.key(entry.at, path, key, known);
+                }
                 continue;
             }
+            let (at, value) = (entry.at, &entry.value);
             match kind {
-                StyleKind::Flex => self.flex_style_entry(&path, key, *span, value),
-                StyleKind::Text => self.text_style_entry(&path, key, *span, value),
+                StyleKind::Flex => self.flex_style_entry(&path, key, at, value),
+                StyleKind::Text => self.text_style_entry(&path, key, at, value),
                 StyleKind::FlexAndText => {
                     // A key both appliers claim (`width`, `height`) means
                     // the same thing to both, so checking it once is
                     // enough and checking it twice would double-report.
                     if in_flex {
-                        self.flex_style_entry(&path, key, *span, value);
+                        self.flex_style_entry(&path, key, at, value);
                     } else {
-                        self.text_style_entry(&path, key, *span, value);
+                        self.text_style_entry(&path, key, at, value);
                     }
                 }
-                StyleKind::Grid => {
-                    match *key {
-                        "padding" | "margin" => self.map_keys(&path, value, SPACING_KEYS),
-                        "background_color" | "cell_color" => {
-                            self.map_keys(&path, value, COLOR_KEYS)
-                        }
-                        "corner_radius" | "corner_chamfer" => {
-                            self.map_keys(&path, value, CORNER_KEYS)
-                        }
-                        _ => {}
-                    };
-                }
+                StyleKind::Grid => match key {
+                    "padding" | "margin" => self.map_keys(&path, value, SPACING_KEYS),
+                    "background_color" | "cell_color" => self.map_keys(&path, value, COLOR_KEYS),
+                    "corner_radius" | "corner_chamfer" => self.map_keys(&path, value, CORNER_KEYS),
+                    _ => {}
+                },
                 StyleKind::None => {}
             }
         }
@@ -982,18 +1413,35 @@ impl<'a> Check<'a> {
 
     /// The whole of one widget: its property names, its style maps, and
     /// the closed-set values in its root properties.
-    fn widget(&mut self, properties: &[(&str, Span, Node)]) {
+    fn widget(&mut self, properties: &[(&str, At, Node)]) {
         let Some((known, style_kind)) = widget_vocabulary(&self.widget) else {
             return;
         };
         let slots = style_slots(&self.widget);
-        for (key, span, value) in properties {
+        for (key, at, value) in properties {
             if !known.contains(key) && !GRID_PLACEMENT.contains(key) {
-                self.key(*span, key.to_string(), key, known);
+                self.key(*at, key.to_string(), key, known);
                 continue;
             }
             if slots.contains(key) {
-                self.style_map(key, style_kind, value);
+                self.style_map(key, style_kind, known, value);
+                continue;
+            }
+            // `states: { hover: {…}, … }` — a map of style maps, each
+            // checked as the widget's style is.
+            if *key == "states" {
+                let states = match self.widget.as_str() {
+                    "text" => TEXT_STATES,
+                    _ => FLEX_STATES,
+                };
+                for entry in value.entries() {
+                    let path = format!("states.{}", entry.key);
+                    if !states.contains(&entry.key) {
+                        self.key(entry.at, path, entry.key, states);
+                        continue;
+                    }
+                    self.style_map(&path, style_kind, known, &entry.value);
+                }
                 continue;
             }
             // Root properties with a closed vocabulary of their own.
@@ -1018,85 +1466,297 @@ impl<'a> Check<'a> {
     }
 }
 
+impl Check<'_> {
+    /// A component call site against the component's declared props: every
+    /// property written must be a prop, and every prop with no default
+    /// must be written.
+    fn component(
+        &mut self,
+        call: &crate::parser::Widget,
+        file: &str,
+        props: &[crate::parser::Prop],
+    ) {
+        let declared = intern(props.iter().map(|p| p.name.get()).collect());
+        for (key, _) in &call.properties {
+            let key_name = key.get();
+            if !declared.contains(&key_name.as_str()) {
+                self.key(
+                    At {
+                        span: key.span,
+                        file,
+                    },
+                    key_name.clone(),
+                    &key_name,
+                    declared,
+                );
+            }
+        }
+        for prop in props.iter().filter(|p| p.default.is_none()) {
+            let name = prop.name.get();
+            if !call.properties.iter().any(|(k, _)| k.get() == name) {
+                self.push(
+                    At {
+                        span: call.identifier.span,
+                        file,
+                    },
+                    name.clone(),
+                    Kind::Missing,
+                    &name,
+                    declared,
+                );
+            }
+        }
+    }
+}
+
+/// A component's prop names as the `'static` list a [`Violation`] carries.
+/// Interned: the same declaration found again is the same slice, so a
+/// document reloaded a thousand times holds one copy per distinct list.
+fn intern(names: Vec<String>) -> &'static [&'static str] {
+    static TABLE: Mutex<Vec<&'static [&'static str]>> = Mutex::new(Vec::new());
+    let mut table = TABLE.lock().expect("vocabulary intern table poisoned");
+    if let Some(found) = table
+        .iter()
+        .find(|known| known.len() == names.len() && known.iter().zip(&names).all(|(a, b)| a == b))
+    {
+        return found;
+    }
+    let leaked: Vec<&'static str> = names
+        .into_iter()
+        .map(|n| &*Box::leak(n.into_boxed_str()))
+        .collect();
+    let leaked: &'static [&'static str] = Box::leak(leaked.into_boxed_slice());
+    table.push(leaked);
+    leaked
+}
+
+/// Whether the checker reads a property's value at all. The rest — the
+/// children, the handlers, the text — are not followed, which is most of
+/// what a scan would otherwise spend its time on.
+fn is_checked_property(widget: &str, key: &str) -> bool {
+    style_slots(widget).contains(&key)
+        || matches!(
+            (widget, key),
+            ("flex", "cycle")
+                | ("flex" | "text", "states")
+                | ("portal", "anchor_offset")
+                | ("pad", "rest")
+                | ("slider", "fill_color" | "thumb_color" | "track_color")
+                | ("pad", "dot_color" | "ring_color")
+        )
+}
+
 // ---------------------------------------------------------------------
-// Feeder 1: a parsed source file.
+// Feeder 1: parsed source files.
 // ---------------------------------------------------------------------
 
 /// Every violation in one `.masque` source, with file, line and column.
 ///
-/// Sees what the author literally wrote: a widget's properties, and a
-/// style map given as a literal. A style map reached through a `let` is
-/// [`Node::Opaque`] here and is the builder feeder's to catch — the two
-/// are complements, not alternatives.
-///
-/// Returns an empty vector for a source that does not parse; a parse
-/// error has its own diagnostics and burying it under a second set of
-/// them helps nobody.
+/// [`scan_sources`] with one file: names the file defines are followed,
+/// and names it imports are not.
 pub fn scan_source(file: &str, source: &str) -> Vec<Violation> {
-    let tokens = crate::scanner::Scanner::new(source.to_string()).scan();
-    let Ok(module) = crate::parser::Parser::new(tokens).parse() else {
-        return Vec::new();
-    };
+    scan_sources(&[(file.to_string(), source.to_string())])
+}
+
+/// Every violation in a document made of several files — the document
+/// and what it imports — with file, line and column.
+///
+/// Sees what the authors wrote, followed as far as the source can say: a
+/// style map written in place, a `let`-bound one, one spread into
+/// another (`{ ...glass, width: 440 }`), the arms of a `match`, a member
+/// of a map (`tokens.panel`), and what a helper returns when it is
+/// called. A name defined at the top level of any file in `files` is
+/// followed into that file, and a violation is reported at the line the
+/// key was written on, whichever file that is. A parameter, a host value
+/// and anything computed are opaque and checked against nothing; the
+/// builder feeder is what reads those, for the widgets a run builds.
+///
+/// A file that does not parse is skipped; a parse error has its own
+/// diagnostics and burying it under a second set of them helps nobody.
+pub fn scan_sources(files: &[(String, String)]) -> Vec<Violation> {
+    let parsed: Vec<(String, crate::parser::Function)> = files
+        .iter()
+        .filter_map(|(file, source)| {
+            let tokens = crate::scanner::Scanner::new(source.clone()).scan();
+            let module = crate::parser::Parser::new(tokens).parse().ok()?;
+            Some((file.clone(), module))
+        })
+        .collect();
+    let corpus = Corpus::new(&parsed);
     let mut out = Vec::new();
-    walk_block(&module.body, &mut |widget| {
-        let name = widget.identifier.get().to_lowercase();
-        if widget_vocabulary(&name).is_none() {
-            return;
-        }
-        let properties: Vec<(&str, Span, Node)> = widget
-            .properties
-            .iter()
-            .map(|(key, value)| (key.as_str(), key.span, node_from_expression(value)))
-            .collect();
-        let mut check = Check {
-            widget: name,
-            origin: Origin::Source(file),
-            out: Vec::new(),
-        };
-        check.widget(&properties);
-        out.extend(check.out);
+    let mut seen = std::collections::HashSet::new();
+    for (file, module) in &parsed {
+        let top = corpus.tops[file.as_str()].clone();
+        let mut scopes = vec![top];
+        walk_block_items(
+            &module.body,
+            file.as_str(),
+            &mut scopes,
+            &mut |widget, file, scopes| {
+                // A widget literal naming a binding is a component call,
+                // exactly as the compiler reads it: its properties are props.
+                let written = widget.identifier.get();
+                let bindings = corpus.bindings(written.as_str(), scopes);
+                if !bindings.is_empty() {
+                    let mut check = Check {
+                        widget: written.clone(),
+                        origin: Origin::Source,
+                        out: Vec::new(),
+                    };
+                    for (binding, at) in bindings {
+                        if let Binding::Value(def_file, value) = binding {
+                            corpus.resolve(value, def_file, &at, FUEL, &mut |end, _, _| {
+                                if let Expression::Literal(crate::parser::Literal::Function(f)) =
+                                    end
+                                {
+                                    if let Some(props) = &f.props {
+                                        check.component(widget, file, props);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    for violation in check.out {
+                        if seen.insert((
+                            violation.site.clone(),
+                            violation.kind,
+                            violation.found.clone(),
+                        )) {
+                            out.push(violation);
+                        }
+                    }
+                    return;
+                }
+                let name = written.to_lowercase();
+                if widget_vocabulary(&name).is_none() {
+                    return;
+                }
+                let properties: Vec<(&str, At, Node)> = widget
+                    .properties
+                    .iter()
+                    .map(|(key, value)| {
+                        let node = match is_checked_property(&name, key.as_str()) {
+                            true => corpus.lower(value, file, scopes, FUEL),
+                            false => Node::Opaque,
+                        };
+                        (
+                            key.as_str(),
+                            At {
+                                span: key.span,
+                                file,
+                            },
+                            node,
+                        )
+                    })
+                    .collect();
+                let mut check = Check {
+                    widget: name,
+                    origin: Origin::Source,
+                    out: Vec::new(),
+                };
+                check.widget(&properties);
+                // One definition read by fifty widgets is one mistake.
+                for violation in check.out {
+                    if seen.insert((
+                        violation.site.clone(),
+                        violation.kind,
+                        violation.found.clone(),
+                    )) {
+                        out.push(violation);
+                    }
+                }
+            },
+        );
+    }
+    out.sort_by(|a, b| match (&a.site, &b.site) {
+        (
+            Site::Source {
+                file: fa,
+                line: la,
+                column: ca,
+            },
+            Site::Source {
+                file: fb,
+                line: lb,
+                column: cb,
+            },
+        ) => (fa, la, ca).cmp(&(fb, lb, cb)),
+        _ => a.site.to_string().cmp(&b.site.to_string()),
     });
-    out.sort_by(|a, b| a.site.to_string().cmp(&b.site.to_string()));
     out
 }
 
-fn walk_block(block: &crate::parser::Block, f: &mut impl FnMut(&crate::parser::Widget)) {
+type Visit<'v, 'a> = dyn FnMut(&'a crate::parser::Widget, &'a str, &[Scope<'a>]) + 'v;
+
+/// A block's statements, inside a scope of the block's own `let`s. The
+/// module's top level is the caller's scope already.
+fn walk_block<'a>(
+    block: &'a crate::parser::Block,
+    file: &'a str,
+    scopes: &mut Vec<Scope<'a>>,
+    f: &mut Visit<'_, 'a>,
+) {
+    scopes.push(Rc::new(scope_of_block(file, block)));
+    walk_block_items(block, file, scopes, f);
+    scopes.pop();
+}
+
+fn walk_block_items<'a>(
+    block: &'a crate::parser::Block,
+    file: &'a str,
+    scopes: &mut Vec<Scope<'a>>,
+    f: &mut Visit<'_, 'a>,
+) {
     for statement in &block.statement_list {
-        walk_statement(statement, f);
+        walk_statement(statement, file, scopes, f);
     }
 }
 
-fn walk_statement(
-    statement: &crate::parser::Statement,
-    f: &mut impl FnMut(&crate::parser::Widget),
+fn with_variable<'a>(
+    name: &'a str,
+    scopes: &mut Vec<Scope<'a>>,
+    body: impl FnOnce(&mut Vec<Scope<'a>>),
+) {
+    scopes.push(Rc::new(HashMap::from([(name, Binding::Opaque)])));
+    body(scopes);
+    scopes.pop();
+}
+
+fn walk_statement<'a>(
+    statement: &'a crate::parser::Statement,
+    file: &'a str,
+    scopes: &mut Vec<Scope<'a>>,
+    f: &mut Visit<'_, 'a>,
 ) {
     use crate::parser::Statement as S;
     match statement {
-        S::Expression(s) => walk_expression(&s.value, f),
-        S::Declare(s) => walk_expression(&s.value, f),
-        S::DeclareState(s) => walk_expression(&s.value, f),
-        S::Assign(s) => walk_expression(&s.value, f),
-        S::Log(s) => walk_expression(&s.value, f),
+        S::Expression(s) => walk_expression(&s.value, file, scopes, f),
+        S::Declare(s) => walk_expression(&s.value, file, scopes, f),
+        S::DeclareState(s) => walk_expression(&s.value, file, scopes, f),
+        S::Assign(s) => walk_expression(&s.value, file, scopes, f),
+        S::Log(s) => walk_expression(&s.value, file, scopes, f),
         S::Return(s) => {
             if let Some(value) = &s.value {
-                walk_expression(value, f);
+                walk_expression(value, file, scopes, f);
             }
         }
         S::Conditional(s) => {
             for (condition, block) in &s.branches {
-                walk_expression(condition, f);
-                walk_block(block, f);
+                walk_expression(condition, file, scopes, f);
+                walk_block(block, file, scopes, f);
             }
             if let Some(block) = &s.else_block {
-                walk_block(block, f);
+                walk_block(block, file, scopes, f);
             }
         }
         S::ForLoop(s) => {
-            walk_expression(&s.range_start, f);
-            walk_expression(&s.range_end, f);
-            walk_block(&s.body, f);
+            walk_expression(&s.range_start, file, scopes, f);
+            walk_expression(&s.range_end, file, scopes, f);
+            with_variable(s.variable.as_str(), scopes, |scopes| {
+                walk_block(&s.body, file, scopes, f)
+            });
         }
-        S::ScreenDeclaration(s) => walk_expression(&s.view, f),
+        S::ScreenDeclaration(s) => walk_expression(&s.view, file, scopes, f),
         S::Import(_)
         | S::RecordDeclaration(_)
         | S::HostStateDeclaration(_)
@@ -1105,68 +1765,79 @@ fn walk_statement(
     }
 }
 
-fn walk_expression(expr: &Expression, f: &mut impl FnMut(&crate::parser::Widget)) {
+fn walk_expression<'a>(
+    expr: &'a Expression,
+    file: &'a str,
+    scopes: &mut Vec<Scope<'a>>,
+    f: &mut Visit<'_, 'a>,
+) {
+    use crate::parser::Literal as L;
     use Expression as E;
     match expr {
         E::Widget(widget) => {
-            f(widget);
+            f(widget, file, scopes);
             for (_, value) in &widget.properties {
-                walk_expression(value, f);
+                walk_expression(value, file, scopes, f);
             }
         }
-        E::Literal(literal) => walk_literal(literal, f),
-        E::Unary(e) => walk_expression(&e.value, f),
-        E::Binary(e) => {
-            walk_expression(&e.left, f);
-            walk_expression(&e.right, f);
+        E::Literal(L::Map(map)) => {
+            for value in map.values() {
+                walk_expression(value, file, scopes, f);
+            }
         }
-        E::Grouping(e) => walk_expression(&e.value, f),
-        E::MemberAccess(e) => walk_expression(&e.object, f),
+        E::Literal(L::Array(array)) => {
+            for element in &array.elements {
+                walk_expression(element, file, scopes, f);
+            }
+        }
+        E::Literal(L::Function(function)) => {
+            scopes.push(scope_of_params(function));
+            for prop in function.props.iter().flatten() {
+                if let Some(default) = &prop.default {
+                    walk_expression(default, file, scopes, f);
+                }
+            }
+            walk_block(&function.body, file, scopes, f);
+            scopes.pop();
+        }
+        E::Literal(_) => {}
+        E::Unary(e) => walk_expression(&e.value, file, scopes, f),
+        E::Binary(e) => {
+            walk_expression(&e.left, file, scopes, f);
+            walk_expression(&e.right, file, scopes, f);
+        }
+        E::Grouping(e) => walk_expression(&e.value, file, scopes, f),
+        E::MemberAccess(e) => walk_expression(&e.object, file, scopes, f),
         E::Call(e) => {
-            walk_expression(&e.callee, f);
+            walk_expression(&e.callee, file, scopes, f);
             for argument in &e.arguments {
-                walk_expression(argument, f);
+                walk_expression(argument, file, scopes, f);
             }
         }
         E::IndexAccess(e) => {
-            walk_expression(&e.object, f);
-            walk_expression(&e.index, f);
+            walk_expression(&e.object, file, scopes, f);
+            walk_expression(&e.index, file, scopes, f);
         }
         E::Range(e) => {
-            walk_expression(&e.start, f);
-            walk_expression(&e.end, f);
+            walk_expression(&e.start, file, scopes, f);
+            walk_expression(&e.end, file, scopes, f);
         }
         E::ForLoop(e) | E::SpreadForLoop(e) => {
-            walk_expression(&e.range_start, f);
-            walk_expression(&e.range_end, f);
-            walk_block(&e.body, f);
+            walk_expression(&e.range_start, file, scopes, f);
+            walk_expression(&e.range_end, file, scopes, f);
+            with_variable(e.variable.as_str(), scopes, |scopes| {
+                walk_block(&e.body, file, scopes, f)
+            });
         }
-        E::Spread(e) => walk_expression(&e.inner, f),
+        E::Spread(e) => walk_expression(&e.inner, file, scopes, f),
         E::Match(e) => {
-            walk_expression(&e.scrutinee, f);
+            walk_expression(&e.scrutinee, file, scopes, f);
             for (pattern, block) in &e.arms {
-                walk_expression(pattern, f);
-                walk_block(block, f);
+                walk_expression(pattern, file, scopes, f);
+                walk_block(block, file, scopes, f);
             }
         }
         E::PrefixIncrement(_) | E::PostfixIncrement(_) => {}
-    }
-}
-
-fn walk_literal(literal: &Literal, f: &mut impl FnMut(&crate::parser::Widget)) {
-    match literal {
-        Literal::Map(map) => {
-            for value in map.values() {
-                walk_expression(value, f);
-            }
-        }
-        Literal::Array(array) => {
-            for element in &array.elements {
-                walk_expression(element, f);
-            }
-        }
-        Literal::Function(function) => walk_block(&function.body, f),
-        _ => {}
     }
 }
 
@@ -1223,9 +1894,13 @@ pub(crate) fn check_descriptor(
     if widget_vocabulary(&name).is_none() {
         return;
     }
-    let nodes: Vec<(&str, Span, Node)> = properties
+    let nowhere = At {
+        span: Span::zero(),
+        file: "",
+    };
+    let nodes: Vec<(&str, At, Node)> = properties
         .iter()
-        .map(|(key, value)| (key.as_str(), Span::zero(), node_from_value(value)))
+        .map(|(key, value)| (key.as_str(), nowhere, node_from_value(value)))
         .collect();
     let mut check = Check {
         widget: name,
@@ -1349,15 +2024,139 @@ mod tests {
         assert_eq!(found, vec!["style.corner_radius.tl|Key|tl"]);
     }
 
+    /// A `let`-bound style map is read where it was bound, and reported
+    /// at the line its key was written on.
     #[test]
-    fn a_dynamic_value_is_checked_against_nothing() {
-        // The static scan sees a `let`, not a map. The builder feeder is
-        // what covers this, and reporting a guess here would be the false
-        // positive that gets the whole thing turned off.
+    fn a_bound_style_map_is_followed_to_its_definition() {
         let source = r#"
             let s = { anything_at_all: 1 };
             let main = fn () { Flex { style: s } };"#;
-        assert!(scan(source).is_empty());
+        assert_eq!(
+            scan(source),
+            vec!["style.anything_at_all|Key|anything_at_all"]
+        );
+        assert_eq!(
+            scan_source("t.masque", source)[0].site,
+            Site::Source {
+                file: "t.masque".into(),
+                line: 2,
+                column: 23
+            }
+        );
+    }
+
+    /// What the source cannot know is checked against nothing: a
+    /// parameter shadows a top-level name of the same spelling, and a
+    /// host value is not a map the scan can read.
+    #[test]
+    fn a_parameter_or_a_host_value_is_checked_against_nothing() {
+        let source = r#"
+            let s = { anything_at_all: 1 };
+            let card = fn (s: map) { Flex { style: s } };
+            let main = fn () { Flex { style: host.look, children: [card({ width: 1 })] } };"#;
+        assert!(scan(source).is_empty(), "{:?}", scan(source));
+    }
+
+    #[test]
+    fn a_spread_a_match_a_member_and_a_helper_are_followed() {
+        let source = r#"
+            let glass = { blurr: 4 };
+            let tokens = { panel: { paddin: 2 } };
+            let hot = { opacty: 1 };
+            let tint = fn (on: bool) { let m = { colr: 1 }; m };
+            let main = fn () {
+              Flex {
+                style: { ...glass, width: 4 },
+                hover_style: match on { true => hot, false => tokens.panel },
+                exit: tint(true),
+              }
+            };"#;
+        let mut found = scan(source);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                "exit.colr|Key|colr",
+                "hover_style.opacty|Key|opacty",
+                "hover_style.paddin|Key|paddin",
+                "style.blurr|Key|blurr",
+            ]
+        );
+    }
+
+    /// A document's imports share its environment, so a name one file
+    /// binds is followed from another, and reported in the file it was
+    /// written in.
+    #[test]
+    fn a_name_another_file_binds_is_followed_into_that_file() {
+        let found = scan_sources(&[
+            (
+                "doc.masque".into(),
+                "let main = fn () { Flex { style: { ...look } } };".into(),
+            ),
+            ("look.masque".into(), "let look = {\n  margn: 4 };".into()),
+        ]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].site,
+            Site::Source {
+                file: "look.masque".into(),
+                line: 2,
+                column: 3
+            }
+        );
+        assert_eq!(found[0].suggestion, Some("margin"));
+    }
+
+    /// One definition read by many widgets is one mistake.
+    #[test]
+    fn a_shared_mistake_is_reported_once() {
+        let source = r#"
+            let s = { colr: 1 };
+            let main = fn () { Flex { children: [Flex { style: s }, Flex { hover_style: s }] } };"#;
+        assert_eq!(scan(source).len(), 1);
+    }
+
+    /// A widget property inside a style map is a word masque has, in the
+    /// wrong place, and the report says so rather than calling it unknown.
+    #[test]
+    fn a_widget_property_inside_style_is_misplaced() {
+        let found = scan_source(
+            "t.masque",
+            r#"let main = fn () { Flex { style: { block_interactions: false } } };"#,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, Kind::Misplaced);
+        assert!(
+            found[0].to_string().contains("beside `style`"),
+            "{}",
+            found[0]
+        );
+    }
+
+    /// The sub-keys of every map-valued style key are closed sets.
+    #[test]
+    fn a_map_valued_keys_sub_keys_are_checked() {
+        let source = r#"let main = fn () { Flex { style: {
+            padding: { horizontal: 12 },
+            margin: { vertical: 4 },
+            border: { width: 1, colour: { r: 1, g: 1, b: 1, a: 1 } },
+            transition: { opacity: { stiffnes: 300 }, size: "spring" },
+            shadow: [{ blur: 4, offset: 2 }],
+        } } };"#;
+        let mut found = scan(source);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                "style.border.colour|Key|colour",
+                "style.margin.vertical|Key|vertical",
+                "style.padding.horizontal|Key|horizontal",
+                "style.shadow[0].offset|Key|offset",
+                "style.transition.opacity.stiffnes|Key|stiffnes",
+                "style.transition.size|Key|size",
+            ]
+        );
     }
 
     #[test]

@@ -29,7 +29,7 @@ let hud_pip = fn (p: map, alarm: bool, round: bool) {
 // One labelled stat: a small-caps tag beside its value in the given ink.
 let hud_stat = fn (label: string, value: string, color: map) {
   Flex {
-    style: { width: "shrink", height: "shrink", direction: "row", cross_alignment: "baseline", gap: 5 },
+    style: { width: "shrink", height: "shrink", direction: "row", cross_alignment: "start", gap: 5 },
     children: [
       Text {
         text: label,
@@ -138,7 +138,7 @@ let hud_you = fn () {
         },
       },
       Flex {
-        style: { width: "shrink", height: "shrink", direction: "row", cross_alignment: "baseline", gap: 18 },
+        style: { width: "shrink", height: "shrink", direction: "row", cross_alignment: "start", gap: 18 },
         children: [
           hud_stat(hud.purse_label, hud.purse, match hud.purse_lit { true => col_gold, false => col_muted }),
           hud_stat("impropriety", hud.impropriety, match hud.impropriety_alarm { true => col_wax, false => col_muted }),

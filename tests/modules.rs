@@ -285,7 +285,7 @@ fn a_module_that_selects_declares_the_events_it_raises() {
         &dir,
         "pause.masque",
         "select pause { rows };\n\
-         let body = fn () { Text { text: rows, on_click: fn () { event(\"menu\", \"quit\") } } };\n",
+         let body = fn () { Flex { mouse_down: fn () { event(\"menu\", \"quit\") }, children: [Text { text: rows }] } };\n",
     );
     let path = write(
         &dir,
@@ -326,8 +326,8 @@ fn a_shared_modules_vocabulary_stays_its_own() {
         &dir,
         "stationery.masque",
         "events { join(), confirm() };\n\
-         let joiner = fn () { Text { text: \"Join\", on_click: fn () { event(\"join\") } } };\n\
-         let sealer = fn () { Text { text: \"Seal\", on_click: fn () { event(\"confirm\") } } };\n",
+         let joiner = fn () { Flex { mouse_down: fn () { event(\"join\") }, children: [Text { text: \"Join\" }] } };\n\
+         let sealer = fn () { Flex { mouse_down: fn () { event(\"confirm\") }, children: [Text { text: \"Seal\" }] } };\n",
     );
     let path = write(
         &dir,

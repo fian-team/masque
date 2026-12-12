@@ -53,6 +53,11 @@ pub struct RuntimeConfig {
     /// runtime would forget everything it had found on every file save,
     /// which is precisely when a author is looking at it.
     pub vocabulary: Option<crate::widget::vocabulary::SinkHandle>,
+    /// What a load does when the document writes a word masque does not
+    /// have. `None` is the build's default
+    /// ([`VocabularyPolicy::for_this_build`](crate::widget::vocabulary::VocabularyPolicy::for_this_build)):
+    /// refuse in a debug build, warn in a release one.
+    pub vocabulary_policy: Option<crate::widget::vocabulary::VocabularyPolicy>,
 }
 
 impl RuntimeConfig {
@@ -179,11 +184,13 @@ impl RuntimeConfig {
     /// Report every style key and enum value this runtime does not
     /// recognise, instead of dropping it silently.
     ///
-    /// Off by default, and deliberately: masque has always dropped what it
-    /// did not recognise, five repositories were written against that,
-    /// and a hard default would break four codebases nobody asked to
-    /// touch. Turning it on changes nothing about what is drawn — a key
-    /// the builder ignores today goes on being ignored — it only says so.
+    /// This is the builder's half of the check, and it is off by default.
+    /// The load-time gate ([`VocabularyPolicy`](crate::widget::vocabulary::VocabularyPolicy))
+    /// already refuses, in a debug build, every word the source itself
+    /// writes; this reads the maps a run actually built, which also
+    /// catches a style map passed in as a parameter or injected by the
+    /// host. Turning it on changes nothing about what is drawn — a key
+    /// the builder ignores goes on being ignored — it only says so.
     ///
     /// Findings arrive in [`crate::Masque::vocabulary_violations`], and
     /// each one is printed once as it is first seen. Nothing fails: a UI
@@ -207,6 +214,19 @@ impl RuntimeConfig {
                 .to_vec(),
             None => Vec::new(),
         }
+    }
+
+    /// Override what a load does about a word masque does not have
+    /// ([`VocabularyPolicy`](crate::widget::vocabulary::VocabularyPolicy)).
+    /// For a host that loads documents it did not write and must show
+    /// them anyway, such as a previewer; a game's own documents keep the
+    /// build's default.
+    pub fn with_vocabulary_policy(
+        mut self,
+        policy: crate::widget::vocabulary::VocabularyPolicy,
+    ) -> Self {
+        self.vocabulary_policy = Some(policy);
+        self
     }
 
     pub fn with_painter<S, F>(mut self, name: S, painter: F) -> Self

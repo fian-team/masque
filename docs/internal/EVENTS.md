@@ -374,6 +374,14 @@ of it.
   `block_interactions: false` to make a layout-only Flex
   transparent to clicks.
 
+  **Unless an ancestor says `pass_through: true`** (2026-12-11): then
+  the default is `false` for that ancestor and everything under it,
+  so a click-through layer is one line rather than one per box. A
+  widget's own `block_interactions:` still wins, `pass_through: false`
+  ends the inheritance for a subtree, and a Portal's content does not
+  inherit it. The builder carries the flag down the build
+  (`builder::with_pass_through`); nothing about dispatch changed.
+
   *Why:* the common case for a styled container (a card, a
   panel) is that clicks landing on its background should not
   fall through to whatever is behind it. Default-to-block matches

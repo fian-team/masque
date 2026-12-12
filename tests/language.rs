@@ -342,6 +342,54 @@ fn or_false_false() {
     assert_eq!(eval("false || false"), Value::Boolean(false));
 }
 
+/// The right side of `&&` runs only when the left is `true`. Reading a
+/// key a map does not have is an error, so each of these fails unless
+/// the read is skipped.
+#[test]
+fn and_short_circuits() {
+    assert_eq!(eval("let m = {}; false && m.missing"), Value::Boolean(false));
+    assert_eq!(
+        eval(r#"let m = { a: "x" }; let has = false; let r = has && m.b == "x"; r"#),
+        Value::Boolean(false)
+    );
+    assert_eq!(eval("let m = { a: true }; true && m.a"), Value::Boolean(true));
+}
+
+#[test]
+fn or_short_circuits() {
+    assert_eq!(eval("let m = {}; true || m.missing"), Value::Boolean(true));
+    assert_eq!(eval("let m = { a: false }; false || m.a"), Value::Boolean(false));
+}
+
+/// A guard on the left of a chain protects every read to its right.
+#[test]
+fn a_chain_short_circuits_left_to_right() {
+    assert_eq!(
+        eval("let m = {}; false && m.a && m.b || true"),
+        Value::Boolean(true)
+    );
+    assert_eq!(
+        eval("let m = {}; true || m.a && m.b"),
+        Value::Boolean(true)
+    );
+}
+
+/// Short-circuiting keeps both operators boolean: a left side that is not
+/// a boolean is still an error, on the path that skips the right side too.
+#[test]
+fn a_non_boolean_operand_is_still_an_error() {
+    for source in ["1 && true", "1 || true", "true && 1", "false || 1"] {
+        let wrapped = format!("let main = fn () {{ {source} }};");
+        let mut runtime =
+            masque::runtime::Runtime::from_source(&wrapped, None).expect("from_source");
+        let module = runtime.get_module().expect("module").clone();
+        assert!(
+            runtime.execute_module(&module).is_err(),
+            "{source} should be a type error"
+        );
+    }
+}
+
 // ===========================================================================
 // Control flow
 // ===========================================================================

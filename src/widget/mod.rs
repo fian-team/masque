@@ -394,6 +394,14 @@ pub struct UI {
     layout_counts: LayoutCounts,
     /// Currently-focused widget, if any.
     focused: Option<WidgetRef>,
+    /// The focused widget's ancestors, root first, each told it has focus
+    /// within ([`Widget::set_focus_within`]). Weak, so that holding them
+    /// cannot keep a widget the tree dropped alive — `reconcile` reads a
+    /// strong count to learn the focused widget left.
+    focus_within: Vec<std::sync::Weak<Mutex<dyn Widget>>>,
+    /// The widgets the last `mouse_down` set `pressed`, cleared on the
+    /// release ([`Widget::set_pressed`]).
+    pressed: Vec<std::sync::Weak<Mutex<dyn Widget>>>,
     /// Font collection with registered custom fonts. Shared with the
     /// rendering backend and made available to widgets during layout via
     /// a thread-local.
@@ -532,6 +540,8 @@ impl UI {
             needs_boundary_layout: false,
             layout_counts: LayoutCounts::default(),
             focused: None,
+            focus_within: Vec::new(),
+            pressed: Vec::new(),
             font_collection: None,
             default_font: None,
             default_font_features: Vec::new(),
@@ -686,6 +696,11 @@ impl UI {
     }
 
     pub fn call_event(&mut self, event: &Event) -> bool {
+        // A release ends every press, wherever the pointer is by now and
+        // whoever the release is delivered to.
+        if event.name == "mouse_up" {
+            self.release_pressed();
+        }
         // A press armed on a drag source, or a drag in flight, sees the
         // event first (`drag_gesture`); a live drag owns the pointer.
         if let Some(handled) = self.pump_drag_gesture(event) {
@@ -758,6 +773,10 @@ impl UI {
             // For click events, we need to find all widgets that contain the point
             // and call their event handlers in order from child to parent
             let handled = self.handle_click_event(event, point, &mut ctx);
+            if event.name == "mouse_down" {
+                self.release_pressed();
+                self.pressed = std::mem::take(&mut ctx.pressed);
+            }
 
             // Process focus request from context. Phase 2 M4:
             // route through try_set_focus so a focus_trap
@@ -907,6 +926,7 @@ impl UI {
     /// (a press elsewhere, Tab, Escape, a trap's restoration), so a
     /// field's `on_blur` cannot depend on which door the focus left by.
     fn blur_if_moved(&mut self, previous: Option<WidgetRef>) {
+        self.sync_focus_within();
         let Some(previous) = previous else {
             return;
         };
@@ -918,6 +938,63 @@ impl UI {
             let mut g = previous.lock().expect("widget lock poisoned");
             g.lost_focus();
         }
+    }
+
+    /// Clear the `pressed` state of everything the last press set it on.
+    fn release_pressed(&mut self) {
+        for weak in std::mem::take(&mut self.pressed) {
+            if let Some(widget) = weak.upgrade() {
+                widget
+                    .lock()
+                    .expect("widget lock poisoned")
+                    .set_pressed(false);
+                self.needs_repaint = true;
+            }
+        }
+    }
+
+    /// Tell the focused widget's ancestors they have focus within, and the
+    /// ancestors of what was focused before that they no longer do — the
+    /// `focused` interaction state of a container. Called wherever focus
+    /// can have moved: every write that takes focus away funnels through
+    /// [`Self::blur_if_moved`], and a reconcile can replace an ancestor.
+    fn sync_focus_within(&mut self) {
+        let mut path = Vec::new();
+        if let Some(focused) = self.focused.clone() {
+            if path_to(&self.root, &focused, &mut path) {
+                // The focused widget itself is focused, not focused within.
+                path.pop();
+            } else {
+                path.clear();
+            }
+        }
+        if path.is_empty() && self.focus_within.is_empty() {
+            return;
+        }
+        let now: Vec<std::sync::Weak<Mutex<dyn Widget>>> =
+            path.iter().map(Arc::downgrade).collect();
+        for old in std::mem::take(&mut self.focus_within) {
+            if now.iter().any(|w| w.ptr_eq(&old)) {
+                continue;
+            }
+            if let Some(widget) = old.upgrade() {
+                widget
+                    .lock()
+                    .expect("widget lock poisoned")
+                    .set_focus_within(false);
+                self.needs_repaint = true;
+            }
+        }
+        for widget in &path {
+            widget
+                .lock()
+                .expect("widget lock poisoned")
+                .set_focus_within(true);
+        }
+        if !path.is_empty() {
+            self.needs_repaint = true;
+        }
+        self.focus_within = now;
     }
 
     /// Choose between layout-invalidation and repaint-only after a handled
@@ -1799,6 +1876,9 @@ impl UI {
                 self.focused = None;
             }
         }
+        if self.focused.is_some() || !self.focus_within.is_empty() {
+            self.sync_focus_within();
+        }
         // Same for a captured widget that left the tree mid-gesture: the
         // release would otherwise go to a widget nothing draws.
         if let Some((captured, _)) = self.captured.as_ref() {
@@ -2089,6 +2169,8 @@ impl UI {
         self.focus_stack.clear();
         self.portal_layers.clear();
         self.focused = None;
+        self.focus_within.clear();
+        self.pressed.clear();
         self.captured = None;
         self.hover_obstructed = false;
         // Phase 3 M2: drop the drag preview if any was in
@@ -2615,6 +2697,17 @@ pub trait Widget: Downcast {
     /// use this flag to decide whether to merge the override into their
     /// effective style.
     fn set_hovered(&mut self, _hovered: bool) {}
+
+    /// The `pressed` interaction state: set by the widget itself when a
+    /// `mouse_down` lands on it (recording itself in
+    /// [`EventContext::pressed`](event::EventContext::pressed)), cleared by
+    /// the [`UI`] on the release. Default: ignored.
+    fn set_pressed(&mut self, _pressed: bool) {}
+
+    /// The `focused` interaction state of a container: focus is on this
+    /// widget or inside it. Kept by the [`UI`] whenever focus moves.
+    /// Default: ignored.
+    fn set_focus_within(&mut self, _within: bool) {}
 
     /// Where the pointer is while it is over this widget, in the same
     /// parent-relative space as [`Widget::contains_point`]; `None` once it

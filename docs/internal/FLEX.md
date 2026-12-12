@@ -140,6 +140,19 @@ one line.
   - A layout change that skips the pre-pass for performance —
     breaks mixed-Shrink-and-Grow rows.
 
+- **A grow share held back by a ceiling goes to the other grow
+  children.** `max_width` / `max_height` clamp in
+  `clamped_dimensions`, after the share is computed, so on their own
+  they left the clamped child's surplus unused. `grow_shares` runs
+  CSS's freeze loop before the children are laid out: a child whose
+  share passes its ceiling is frozen at the `(pool, basis)` pair that
+  lands it there, its size leaves the pool and its weight the basis,
+  and the loop repeats for the rest. Each child is then sized from its
+  own pair, through the same `get_dimensions` arithmetic. It is
+  skipped in a wrapping container (each line has its own pool) and
+  while a measure pass reads grow as shrink. Tests:
+  `tests/max_width.rs`, `tests/max_height.rs`.
+
 - **`Percent` is a known TODO; today it's 0.** Authors using
   `Percent(0.5)` will see a 0-sized widget. The parser accepts
   `width: "50%"`-style values? Actually no — `parse_size_value`

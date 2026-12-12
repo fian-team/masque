@@ -547,6 +547,7 @@ impl Compiler {
             | OpCode::SetUpvalue(_)
             | OpCode::AppendForExpr
             | OpCode::SpreadForExpr
+            | OpCode::CheckProps(_)
             | OpCode::JumpIfFalse(_) => -1,
 
             // Pop the trailing result + N locals, push the result back.
@@ -557,6 +558,7 @@ impl Compiler {
             | OpCode::Not
             | OpCode::ArrayLength
             | OpCode::GetProperty(_)
+            | OpCode::HasProp(_)
             | OpCode::Log
             | OpCode::DeclareState(_) => 0,
 
@@ -1073,6 +1075,7 @@ impl Compiler {
                     return_type: crate::parser::Identifier::synthetic("infer"),
                     // Synthesised, so it annotates nothing.
                     annotations: Vec::new(),
+                    props: None,
                     body: Block {
                         // A `Return`, not an expression statement: a
                         // function body's trailing value reaches its caller
@@ -1314,6 +1317,35 @@ impl Compiler {
                 };
                 Ok(())
             }
+            // `&&` and `||` short-circuit: the right side runs only when
+            // the left has not already decided the answer, so
+            // `node.navigable && node.value != ""` reads `value` only on a
+            // navigable node. Both are typed as before: the answer is a
+            // boolean, and a left side that is not one is an error rather
+            // than a value passed through (the `True`/`Or` on the `||`
+            // short path is what keeps that check).
+            Expression::Binary(binary) if binary.operator == Operator::And => {
+                self.compile_expression(&binary.left)?;
+                self.emit(OpCode::Dup);
+                let short = self.emit_jump(OpCode::JumpIfFalse(0));
+                self.compile_expression(&binary.right)?;
+                self.emit(OpCode::And);
+                self.patch_jump(short);
+                Ok(())
+            }
+            Expression::Binary(binary) if binary.operator == Operator::Or => {
+                self.compile_expression(&binary.left)?;
+                self.emit(OpCode::Dup);
+                let long = self.emit_jump(OpCode::JumpIfFalse(0));
+                self.emit(OpCode::True);
+                self.emit(OpCode::Or);
+                let done = self.emit_jump(OpCode::Jump(0));
+                self.patch_jump(long);
+                self.compile_expression(&binary.right)?;
+                self.emit(OpCode::Or);
+                self.patch_jump(done);
+                Ok(())
+            }
             Expression::Binary(binary) => {
                 self.compile_expression(&binary.left)?;
                 self.compile_expression(&binary.right)?;
@@ -1444,6 +1476,16 @@ impl Compiler {
                         identifier_constant: flex_const,
                         property_count: 1,
                     });
+                    return Ok(());
+                }
+
+                // `Button { label: "Create" }` where `Button` is a binding in
+                // scope is a component call: the properties are its props
+                // map, and the component checks them and fills the defaults.
+                if self.names_a_component(&ident_name) {
+                    self.compile_literal(&Literal::Identifier(widget.identifier.clone()))?;
+                    self.compile_map_run(&widget.properties)?;
+                    self.emit(OpCode::Call(1));
                     return Ok(());
                 }
 
@@ -1677,7 +1719,10 @@ impl Compiler {
     // -----------------------------------------------------------------------
 
     fn compile_function(&mut self, func: &Function, name: &str) -> Result<(), VMError> {
-        let arity = func.arguments.len() as u8;
+        let arity = match func.props {
+            Some(_) => 1,
+            None => func.arguments.len() as u8,
+        };
 
         // Take `self` out and create a child compiler.
         let parent = std::mem::replace(self, Compiler::new("<dummy>".to_string(), 0));
@@ -1700,6 +1745,9 @@ impl Compiler {
         // Declare parameters as locals in the child scope.
         for param in &func.arguments {
             child.add_param_local(param.get());
+        }
+        if let Some(props) = &func.props {
+            child.compile_props_prologue(props, name)?;
         }
 
         // Compile the function body.
@@ -1732,6 +1780,75 @@ impl Compiler {
         // Restore self.
         *self = *restored_parent;
         Ok(())
+    }
+
+    /// A component's prologue: check the props map it was called with
+    /// against its declaration, then bind each prop as a local — the value
+    /// passed, or its default. Defaults are compiled here, in the
+    /// component's own scope, so a default may read an earlier prop.
+    ///
+    /// The map is the one parameter, in a slot named `{props}`, which no
+    /// identifier can spell.
+    fn compile_props_prologue(
+        &mut self,
+        props: &[crate::parser::Prop],
+        component: &str,
+    ) -> Result<(), VMError> {
+        let slot = self.add_param_local("{props}".to_string());
+        let names: Vec<Value> = props.iter().map(|p| Value::String(p.name.get())).collect();
+        let required: Vec<Value> = props
+            .iter()
+            .filter(|p| p.default.is_none())
+            .map(|p| Value::String(p.name.get()))
+            .collect();
+        let declaration = Value::Map(
+            std::collections::HashMap::from([
+                (
+                    "component".to_string(),
+                    Value::String(component.to_string()),
+                ),
+                ("props".to_string(), Value::Array(names.into())),
+                ("required".to_string(), Value::Array(required.into())),
+            ])
+            .into(),
+        );
+        let declaration = self.chunk().add_constant(declaration);
+        self.emit(OpCode::GetLocal(slot));
+        self.emit(OpCode::CheckProps(declaration));
+
+        for prop in props {
+            let key = self.chunk().add_constant(Value::String(prop.name.get()));
+            match &prop.default {
+                None => {
+                    self.emit(OpCode::GetLocal(slot));
+                    self.emit(OpCode::GetProperty(key));
+                }
+                Some(default) => {
+                    self.emit(OpCode::GetLocal(slot));
+                    self.emit(OpCode::HasProp(key));
+                    let to_default = self.emit_jump(OpCode::JumpIfFalse(0));
+                    self.emit(OpCode::GetLocal(slot));
+                    self.emit(OpCode::GetProperty(key));
+                    let to_end = self.emit_jump(OpCode::Jump(0));
+                    // The two arms each leave one value; only one runs.
+                    self.stack_depth -= 1;
+                    self.patch_jump(to_default);
+                    self.compile_expression(default)?;
+                    self.patch_jump(to_end);
+                }
+            }
+            self.add_local(prop.name.get(), false);
+        }
+        Ok(())
+    }
+
+    /// Whether a widget literal's name is a binding in scope — a local, an
+    /// upvalue, or a top-level name an import brings — and so a component
+    /// to call rather than a widget type to build.
+    fn names_a_component(&mut self, name: &str) -> bool {
+        self.resolve_local(name).is_some()
+            || self.resolve_upvalue(name).is_some()
+            || self.import_values.contains(name)
     }
 
     // -----------------------------------------------------------------------

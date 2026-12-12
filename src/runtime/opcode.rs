@@ -98,6 +98,13 @@ pub enum OpCode {
     GetIndex,
     /// Pop object, push `object.property` (property name from constants).
     GetProperty(u16),
+    /// Pop a map, push whether it has the key named by the constant — a
+    /// component's prologue asking whether a prop was passed.
+    HasProp(u16),
+    /// Pop a component's props map and check it against the component's
+    /// declaration, a constant map `{ component, props, required }`: every
+    /// key must be a declared prop, and every required prop present.
+    CheckProps(u16),
 
     // -- Widgets ------------------------------------------------------------
     /// Build a widget. The identifier string constant index and property count

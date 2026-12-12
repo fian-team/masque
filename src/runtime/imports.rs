@@ -338,6 +338,49 @@ fn walk_into(
     }
 }
 
+/// Every file `module`'s imports reach, transitively, as the name a
+/// report gives it and its source text: a file's path, or an embedded
+/// source's import string.
+///
+/// What the vocabulary gate reads at load
+/// ([`crate::widget::vocabulary::scan_sources`]). Resolved by the same
+/// rule as [`walk`] and execution, and best-effort like them: a path that
+/// does not resolve or a file that does not parse is left to the real
+/// import, which reports it with its own diagnostics.
+pub(crate) fn sources(module: &Function, space: &ImportSpace, at: Option<&Path>) -> Vec<(String, String)> {
+    fn into(
+        module: &Function,
+        space: &ImportSpace,
+        at: Option<&Path>,
+        seen: &mut HashSet<PathBuf>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        for statement in &module.body.statement_list {
+            let Statement::Import(import) = statement else {
+                continue;
+            };
+            let Some(resolved) = space.resolve(import.get_path(), at) else {
+                continue;
+            };
+            if !seen.insert(resolved.key.clone()) {
+                continue;
+            }
+            let tokens = Scanner::new(resolved.source.clone()).scan();
+            let Ok(imported) = Parser::new(tokens).parse() else {
+                continue;
+            };
+            // The canonical path for a file, the import string for an
+            // embedded source.
+            let name = resolved.key.display().to_string();
+            out.push((name, resolved.source));
+            into(&imported, space, resolved.file.as_deref(), seen, out);
+        }
+    }
+    let mut out = Vec::new();
+    into(module, space, at, &mut HashSet::new(), &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

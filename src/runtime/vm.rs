@@ -764,6 +764,20 @@ impl VM {
                     }
                 }
 
+                OpCode::HasProp(name_idx) => {
+                    let name = self.read_string_constant(name_idx)?;
+                    let has = match self.pop()? {
+                        Value::Map(map) => map.contains_key(&name),
+                        _ => false,
+                    };
+                    self.push(Value::Boolean(has))?;
+                }
+                OpCode::CheckProps(declaration_idx) => {
+                    let props = self.pop()?;
+                    let declaration = self.read_constant(declaration_idx).clone();
+                    check_props(&props, &declaration)?;
+                }
+
                 // -- Widgets -------------------------------------------------
                 OpCode::Widget {
                     identifier_constant,
@@ -999,4 +1013,71 @@ impl VM {
             }
         }
     }
+}
+
+/// A component's props map against its declaration (`OpCode::CheckProps`).
+///
+/// A missing required prop is always an error: there is no value to bind.
+/// An undeclared prop is the vocabulary rule — a debug build refuses it,
+/// naming the nearest declared prop, and a release build says so on stderr
+/// and ignores the key, as it does an unknown style key. The load-time
+/// scan (`widget::vocabulary`) reports the same mistake with a file and a
+/// line wherever the call site is written out; this is the check for a map
+/// assembled at run time.
+fn check_props(props: &Value, declaration: &Value) -> Result<(), VMError> {
+    let Value::Map(declaration) = declaration else {
+        return Ok(());
+    };
+    let names = |key: &str| -> Vec<String> {
+        match declaration.get(key) {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let component = match declaration.get("component") {
+        Some(Value::String(s)) => s.clone(),
+        _ => "component".to_string(),
+    };
+    let declared = names("props");
+    let Value::Map(props) = props else {
+        return Err(VMError::TypeMismatch(format!(
+            "`{component}` takes a map of props, got {props}"
+        )));
+    };
+    let mut passed: Vec<&String> = props.keys().collect();
+    passed.sort();
+    for key in passed {
+        if declared.iter().any(|d| d == key) {
+            continue;
+        }
+        let near = crate::widget::vocabulary::nearest_name(key, &declared);
+        let message = match near {
+            Some(near) => format!(
+                "`{component}` has no prop `{key}` — did you mean `{near}`? (props: {})",
+                declared.join(", ")
+            ),
+            None => format!(
+                "`{component}` has no prop `{key}` (props: {})",
+                declared.join(", ")
+            ),
+        };
+        if cfg!(debug_assertions) {
+            return Err(VMError::InvalidOperation(message));
+        }
+        eprintln!("masque: {message}");
+    }
+    for required in names("required") {
+        if !props.contains_key(&required) {
+            return Err(VMError::InvalidOperation(format!(
+                "`{component}` needs the prop `{required}`, which has no default"
+            )));
+        }
+    }
+    Ok(())
 }

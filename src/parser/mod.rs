@@ -1560,7 +1560,20 @@ impl Parser {
         self.consume_if(scanner::TokenType::Fn)?;
         self.consume_if(scanner::TokenType::LeftParenthesis)?;
 
+        // `fn ({ a, b = 1 })` — a component's props.
+        if self.next_is(vec![scanner::TokenType::LeftBracket]) {
+            function.props = Some(self.parse_props()?);
+        }
+
         while !self.next_is(vec![scanner::TokenType::RightParenthesis]) {
+            if function.props.is_some() {
+                let token = self.current().unwrap();
+                return Err(SyntaxError::new(
+                    token.line,
+                    token.column,
+                    "A component takes its props and nothing else: write every input inside `{ … }`",
+                ));
+            }
             let identifier = self.consume_if_identifier()?;
             self.consume_if(scanner::TokenType::Colon)?;
             // The annotation itself rides out on the module's list; the
@@ -1594,6 +1607,37 @@ impl Parser {
             current_token.column,
             "Failed to parse function",
         ))
+    }
+
+    /// `{ name, name = default, … }` — a component's props, after
+    /// `fn (`. Each is an identifier, optionally `=` and the default value
+    /// it takes when a call site leaves it out; a trailing comma is fine.
+    /// A name written twice is refused here, where the mistake is.
+    fn parse_props(&mut self) -> Result<Vec<Prop>, SyntaxError> {
+        self.consume_if(scanner::TokenType::LeftBracket)?;
+        let mut props: Vec<Prop> = Vec::new();
+        while !self.next_is(vec![scanner::TokenType::RightBracket]) {
+            let name = self.consume_if_identifier()?;
+            if props.iter().any(|p| p.name.get() == name.get()) {
+                return Err(SyntaxError::new(
+                    name.span.start_line,
+                    name.span.start_column,
+                    format!("the prop `{}` is declared twice", name.get()),
+                ));
+            }
+            let default = if self.next_is(vec![scanner::TokenType::Equal]) {
+                self.consume_if(scanner::TokenType::Equal)?;
+                Some(self.expression()?)
+            } else {
+                None
+            };
+            props.push(Prop { name, default });
+            if !self.next_is(vec![scanner::TokenType::RightBracket]) {
+                self.consume_if(scanner::TokenType::Comma)?;
+            }
+        }
+        self.consume_if(scanner::TokenType::RightBracket)?;
+        Ok(props)
     }
 
     /// Parse call arguments after the opening `(`; callee is already known.

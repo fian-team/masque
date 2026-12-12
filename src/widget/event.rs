@@ -117,6 +117,10 @@ pub struct EventContext {
     /// whether it also scrolled something, which `UI::call_wheel`
     /// reports as [`Wheel::used`].
     pub scrolled: bool,
+    /// Every widget a `mouse_down` set `pressed` during this dispatch, so
+    /// the [`UI`](super::UI) can clear them on the release wherever the
+    /// pointer is by then.
+    pub pressed: Vec<std::sync::Weak<Mutex<dyn Widget>>>,
 }
 
 /// What one wheel did, as the two facts two kinds of host ask for
@@ -151,6 +155,7 @@ impl EventContext {
             drag_state: None,
             needs_layout: false,
             scrolled: false,
+            pressed: Vec::new(),
         }
     }
 
@@ -166,6 +171,7 @@ impl EventContext {
             drag_state: None,
             needs_layout: false,
             scrolled: false,
+            pressed: Vec::new(),
         }
     }
 

@@ -35,7 +35,9 @@ fn three_rows() -> Value {
 }
 
 /// Render `source` with `rows` in host state and return the root widget's
-/// properties, which is where a document can hand a value back out.
+/// properties, which is where a document can hand a value back out. The
+/// root is a `Probe`, a name no built-in widget owns, so it may carry any
+/// property without the vocabulary gate refusing the document.
 fn properties(source: &str, rows: &Value) -> HashMap<String, Value> {
     let config =
         RuntimeConfig::new().with_host_state(HashMap::from([("rows".to_string(), rows.clone())]));
@@ -67,7 +69,7 @@ fn a_host_array_read_by_a_document_is_the_host_allocation() {
     let props = properties(
         r#"
 let main = fn () {
-    Flex { all: rows }
+    Probe { all: rows }
 };
 "#,
         &rows,
@@ -84,7 +86,7 @@ fn indexing_a_host_array_shares_the_element() {
     let props = properties(
         r#"
 let main = fn () {
-    Flex { picked: rows[1] }
+    Probe { picked: rows[1] }
 };
 "#,
         &rows,
@@ -103,7 +105,7 @@ fn a_local_bound_to_a_host_array_still_shares_it() {
         r#"
 let main = fn () {
     let r = rows;
-    Flex { all: r, picked: r[2] }
+    Probe { all: r, picked: r[2] }
 };
 "#,
         &rows,
