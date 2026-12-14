@@ -477,6 +477,8 @@ Flex {
 
 **OpenType features**: `font_features: { lnum: 1, tnum: true }` turns features on (`1`/`true`) or off (`0`/`false`) by four-letter tag, on a `Text` or `TextInput`. The host sets app-wide defaults with `RuntimeConfig::with_default_font_features([("lnum", 1)])` (or `Masque::set_default_font_features`), which every text is shaped with; a tag a text names replaces the default's value for it, so `font_features: { lnum: 0 }` gives one text back the face's own figures. Defaults survive hot reload, like the default font.
 
+**Inline spans**: `Text { spans: [{ text: "Keep ", color: … }, { text: "garlic", color: … }], style: { … } }` lays the runs as one paragraph, wrapping together, each run painted in its own `color` (a run with none takes the style's) and every run in the style's geometry. The widget's `text` is the runs' text joined, which is what is measured, so `text` may be left out. A colour animation (`transition`) moves the style's colour, which only the runs without their own colour use. `tests/text_spans.rs` is the record.
+
 **`hover_with_parent: true`** (on `Flex` and `Text`) — the widget is hovered exactly while its parent is, wherever in the parent the pointer is, rather than only while the pointer is over the widget itself. It is how an icon inks in when its whole row is hovered (CSS's `.row:hover .icon`). It chains: set it on the icon *and* the box around it to reach the row.
 
 **`initial`** — style snapshot the widget is born at. The widget's first frame renders at `initial`; subsequent ticks spring toward the declared `style` (target). Without `initial`, the widget mounts at its declared style with no entry animation.

@@ -11,7 +11,7 @@ use crate::widget::{
     slider_widget::SliderWidget,
     style::*,
     text_input_widget::TextInputWidget,
-    text_widget::TextWidget,
+    text_widget::{TextSpan, TextWidget},
     WidgetRef,
 };
 use std::collections::HashMap;
@@ -1899,25 +1899,58 @@ fn create_text_widget(
 ) -> Result<WidgetRef, BridgeError> {
     let style_props = optional_style_map(descriptor);
 
-    // Get text property (required)
-    let text_value = descriptor
-        .properties
-        .get("text")
-        .ok_or_else(|| BridgeError::MissingProperty("text".to_string()))?;
-    let text = match text_value {
-        Value::String(s) => s.clone(),
-        Value::Integer(i) => i.to_string(),
-        Value::Float(f) => f.to_string(),
-        Value::Boolean(b) => b.to_string(),
-        _ => {
+    // `spans: [{ text, color }]` lays inline runs as one paragraph; the
+    // widget's `text` is then their text joined, and `text` may be left
+    // out.
+    let spans: Vec<TextSpan> = match descriptor.properties.get("spans") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                let Value::Map(span) = item else {
+                    return None;
+                };
+                let text = match span.get("text") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Integer(i)) => i.to_string(),
+                    Some(Value::Float(f)) => f.to_string(),
+                    _ => return None,
+                };
+                Some(TextSpan { text, color: span.get("color").and_then(parse_color_value) })
+            })
+            .collect(),
+        Some(_) => {
             return Err(BridgeError::InvalidPropertyType(
-                "text".to_string(),
-                "Expected String, Integer, Float, or Boolean".to_string(),
+                "spans".to_string(),
+                "Expected an Array of { text, color } maps".to_string(),
             ));
         }
+        None => Vec::new(),
+    };
+    let text = match (descriptor.properties.get("text"), spans.is_empty()) {
+        (_, false) => crate::widget::text_widget::joined(&spans),
+        (None, true) => {
+            if descriptor.properties.contains_key("spans") {
+                String::new()
+            } else {
+                return Err(BridgeError::MissingProperty("text".to_string()));
+            }
+        }
+        (Some(text_value), true) => match text_value {
+            Value::String(s) => s.clone(),
+            Value::Integer(i) => i.to_string(),
+            Value::Float(f) => f.to_string(),
+            Value::Boolean(b) => b.to_string(),
+            _ => {
+                return Err(BridgeError::InvalidPropertyType(
+                    "text".to_string(),
+                    "Expected String, Integer, Float, or Boolean".to_string(),
+                ));
+            }
+        },
     };
 
     let mut text_widget = TextWidget::new(text);
+    text_widget.spans = spans;
     // Default to shrink along both axes for text widgets.
     let mut style = TextStyle::default();
     style.width = Size::Shrink;

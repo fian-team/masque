@@ -199,6 +199,153 @@ impl SkiaEnv {
         );
     }
 
+    /// Paint `text` in `style`: its shadows, its outline, then its fill.
+    /// With `spans`, the fill is the spans' runs, each in its own colour,
+    /// and the shadows and outline are the joined text's, which lays out
+    /// the same glyphs.
+    fn draw_paragraph(
+        &mut self,
+        text: &str,
+        spans: &[crate::widget::text_widget::TextSpan],
+        style: &crate::widget::style::TextStyle,
+        x: f32,
+        y: f32,
+        width: f32,
+    ) {
+        // Text paints in LOGICAL space under a canvas DPI transform: the
+        // paragraph is laid out at the logical font size and wrap width —
+        // bit-identical inputs to the layout pass's measurement — so paint
+        // can never break a line the layout didn't. Glyph outlines
+        // rasterize through the canvas matrix at full device resolution;
+        // quality is unchanged.
+        self.apply_text_style(style);
+
+        // Outline pass: stroke the glyphs underneath the fill so the fill color
+        // stays crisp. We bake a stroke paint into the text style, build the
+        // outline paragraph, then restore the fill paint (`self.paint`) for the
+        // fill pass. Both paragraphs are built before the canvas transform is
+        // pushed (building borrows `self`).
+        let outline_paragraph = style.get_outline().map(|outline| {
+            let mut stroke_paint = Paint::default();
+            stroke_paint.set_anti_alias(true);
+            stroke_paint.set_style(PaintStyle::Stroke);
+            // Logical width: the canvas transform below applies the DPI scale.
+            stroke_paint.set_stroke_width(outline.width);
+            stroke_paint.set_stroke_join(skia_safe::paint::Join::Round);
+            stroke_paint.set_color(Color::from_argb(
+                outline.color.a,
+                outline.color.r,
+                outline.color.g,
+                outline.color.b,
+            ));
+            self.text_style.set_foreground_paint(&stroke_paint);
+            let paragraph = self.build_laid_out_paragraph(text, width);
+            self.text_style.set_foreground_paint(&self.paint);
+            paragraph
+        });
+        // Shadow passes, under the outline: one paragraph per active
+        // shadow, its glyphs filled in the shadow's colour and blurred by a
+        // mask filter, painted at the shadow's offset. The sigma is scaled
+        // to device pixels here and the filter told to ignore the canvas
+        // matrix — the convention `draw_shadow` keeps for a panel — so a
+        // `blur: 6` reads the same on a text and on the box beside it.
+        //
+        // Not skia's own `TextShadow`: its paragraph paints the blur with
+        // the matrix ignored and the sigma unscaled, so under the DPI
+        // transform below a shadow would be half as soft at dpi 2.
+        let dpi = self.dpi_scale;
+        let shadow_paragraphs: Vec<_> = style
+            .get_shadows()
+            .iter()
+            .filter(|s| s.is_active())
+            .map(|shadow| {
+                let mut shadow_paint = Paint::default();
+                shadow_paint.set_anti_alias(true);
+                shadow_paint.set_style(PaintStyle::Fill);
+                shadow_paint.set_color(Color::from_argb(
+                    shadow.color.a,
+                    shadow.color.r,
+                    shadow.color.g,
+                    shadow.color.b,
+                ));
+                if shadow.blur > 0.0 {
+                    if let Some(mf) = skia_safe::MaskFilter::blur(
+                        skia_safe::BlurStyle::Normal,
+                        shadow.blur * dpi,
+                        false,
+                    ) {
+                        shadow_paint.set_mask_filter(mf);
+                    }
+                }
+                self.text_style.set_foreground_paint(&shadow_paint);
+                let paragraph = self.build_laid_out_paragraph(text, width);
+                (paragraph, shadow.offset_x, shadow.offset_y)
+            })
+            .collect();
+        self.text_style.set_foreground_paint(&self.paint);
+        let paragraph = match spans.is_empty() {
+            true => self.build_laid_out_paragraph(text, width),
+            false => self.build_laid_out_spans(spans, width),
+        };
+        if std::env::var_os("MASQUE_TEXT_DEBUG").is_some() && paragraph.line_number() > 1 {
+            eprintln!(
+                "[text] wrapped {:?} box_w={:.2} intrinsic={:.2} size={:.2} spacing={:.2} font={:?}",
+                text,
+                width,
+                paragraph.max_intrinsic_width(),
+                style.get_size(),
+                style.get_letter_spacing(),
+                style.get_font(),
+            );
+        }
+
+        let canvas = self.surface.canvas();
+        canvas.save();
+        canvas.scale((dpi, dpi));
+        for (shadow_paragraph, dx, dy) in &shadow_paragraphs {
+            shadow_paragraph.paint(canvas, Point::new(x + dx, y + dy));
+        }
+        if let Some(outline_paragraph) = outline_paragraph {
+            outline_paragraph.paint(canvas, Point::new(x, y));
+        }
+        paragraph.paint(canvas, Point::new(x, y));
+        canvas.restore();
+    }
+
+
+    /// [`Self::build_laid_out_paragraph`] over inline runs: one style per
+    /// span, the current `text_style` with the span's colour as its fill.
+    fn build_laid_out_spans(
+        &self,
+        spans: &[crate::widget::text_widget::TextSpan],
+        scaled_width: f32,
+    ) -> skia_safe::textlayout::Paragraph {
+        let mut paragraph_builder =
+            ParagraphBuilder::new(&self.paragraph_style, &self.font_collection);
+        for span in spans {
+            let mut run = self.text_style.clone();
+            if let Some(c) = span.color {
+                let mut paint = self.paint.clone();
+                paint.set_color(Color::from_argb(c.a, c.r, c.g, c.b));
+                run.set_foreground_paint(&paint);
+            }
+            paragraph_builder.push_style(&run);
+            paragraph_builder.add_text(&span.text);
+            paragraph_builder.pop();
+        }
+        let mut paragraph = paragraph_builder.build();
+        // The same two-pass layout as a single run, so a paragraph of spans
+        // wraps where the measurement said it would.
+        paragraph.layout(f32::INFINITY);
+        let intrinsic = paragraph.max_intrinsic_width();
+        if scaled_width < intrinsic - 0.5 {
+            paragraph.layout(scaled_width);
+        } else {
+            paragraph.layout(scaled_width.max(intrinsic) + 1.0);
+        }
+        paragraph
+    }
+
     /// Build a paragraph for `text` using the current `text_style` and lay it
     /// out, wrapping only when the content exceeds `scaled_width`.
     fn build_laid_out_paragraph(
@@ -790,101 +937,19 @@ impl RenderContext for SkiaEnv {
         y: f32,
         width: f32,
     ) {
-        // Text paints in LOGICAL space under a canvas DPI transform: the
-        // paragraph is laid out at the logical font size and wrap width —
-        // bit-identical inputs to the layout pass's measurement — so paint
-        // can never break a line the layout didn't. Glyph outlines
-        // rasterize through the canvas matrix at full device resolution;
-        // quality is unchanged.
-        self.apply_text_style(style);
+        self.draw_paragraph(text, &[], style, x, y, width);
+    }
 
-        // Outline pass: stroke the glyphs underneath the fill so the fill color
-        // stays crisp. We bake a stroke paint into the text style, build the
-        // outline paragraph, then restore the fill paint (`self.paint`) for the
-        // fill pass. Both paragraphs are built before the canvas transform is
-        // pushed (building borrows `self`).
-        let outline_paragraph = style.get_outline().map(|outline| {
-            let mut stroke_paint = Paint::default();
-            stroke_paint.set_anti_alias(true);
-            stroke_paint.set_style(PaintStyle::Stroke);
-            // Logical width: the canvas transform below applies the DPI scale.
-            stroke_paint.set_stroke_width(outline.width);
-            stroke_paint.set_stroke_join(skia_safe::paint::Join::Round);
-            stroke_paint.set_color(Color::from_argb(
-                outline.color.a,
-                outline.color.r,
-                outline.color.g,
-                outline.color.b,
-            ));
-            self.text_style.set_foreground_paint(&stroke_paint);
-            let paragraph = self.build_laid_out_paragraph(text, width);
-            self.text_style.set_foreground_paint(&self.paint);
-            paragraph
-        });
-        // Shadow passes, under the outline: one paragraph per active
-        // shadow, its glyphs filled in the shadow's colour and blurred by a
-        // mask filter, painted at the shadow's offset. The sigma is scaled
-        // to device pixels here and the filter told to ignore the canvas
-        // matrix — the convention `draw_shadow` keeps for a panel — so a
-        // `blur: 6` reads the same on a text and on the box beside it.
-        //
-        // Not skia's own `TextShadow`: its paragraph paints the blur with
-        // the matrix ignored and the sigma unscaled, so under the DPI
-        // transform below a shadow would be half as soft at dpi 2.
-        let dpi = self.dpi_scale;
-        let shadow_paragraphs: Vec<_> = style
-            .get_shadows()
-            .iter()
-            .filter(|s| s.is_active())
-            .map(|shadow| {
-                let mut shadow_paint = Paint::default();
-                shadow_paint.set_anti_alias(true);
-                shadow_paint.set_style(PaintStyle::Fill);
-                shadow_paint.set_color(Color::from_argb(
-                    shadow.color.a,
-                    shadow.color.r,
-                    shadow.color.g,
-                    shadow.color.b,
-                ));
-                if shadow.blur > 0.0 {
-                    if let Some(mf) = skia_safe::MaskFilter::blur(
-                        skia_safe::BlurStyle::Normal,
-                        shadow.blur * dpi,
-                        false,
-                    ) {
-                        shadow_paint.set_mask_filter(mf);
-                    }
-                }
-                self.text_style.set_foreground_paint(&shadow_paint);
-                let paragraph = self.build_laid_out_paragraph(text, width);
-                (paragraph, shadow.offset_x, shadow.offset_y)
-            })
-            .collect();
-        self.text_style.set_foreground_paint(&self.paint);
-        let paragraph = self.build_laid_out_paragraph(text, width);
-        if std::env::var_os("MASQUE_TEXT_DEBUG").is_some() && paragraph.line_number() > 1 {
-            eprintln!(
-                "[text] wrapped {:?} box_w={:.2} intrinsic={:.2} size={:.2} spacing={:.2} font={:?}",
-                text,
-                width,
-                paragraph.max_intrinsic_width(),
-                style.get_size(),
-                style.get_letter_spacing(),
-                style.get_font(),
-            );
-        }
-
-        let canvas = self.surface.canvas();
-        canvas.save();
-        canvas.scale((dpi, dpi));
-        for (shadow_paragraph, dx, dy) in &shadow_paragraphs {
-            shadow_paragraph.paint(canvas, Point::new(x + dx, y + dy));
-        }
-        if let Some(outline_paragraph) = outline_paragraph {
-            outline_paragraph.paint(canvas, Point::new(x, y));
-        }
-        paragraph.paint(canvas, Point::new(x, y));
-        canvas.restore();
+    fn draw_spans(
+        &mut self,
+        spans: &[crate::widget::text_widget::TextSpan],
+        style: &crate::widget::style::TextStyle,
+        x: f32,
+        y: f32,
+        width: f32,
+    ) {
+        let text = crate::widget::text_widget::joined(spans);
+        self.draw_paragraph(&text, spans, style, x, y, width);
     }
 
     fn draw_line(

@@ -35,8 +35,29 @@ thread_local! {
     });
 }
 
+/// **One run of an inline-styled paragraph**: a `Text`'s `spans: [{ text,
+/// color }]`. The spans are laid as one paragraph, so they wrap together
+/// and every geometry (font, size, weight, spacing, alignment) is the
+/// text style's; a span carries only its fill colour, and a span with no
+/// `color` takes the style's. The widget's `text` is the spans' text
+/// joined, which is what is measured, so a paragraph of spans and the same
+/// text in one colour take the same box.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextSpan {
+    pub text: String,
+    pub color: Option<Color>,
+}
+
+/// The spans' text, joined.
+pub fn joined(spans: &[TextSpan]) -> String {
+    spans.iter().map(|s| s.text.as_str()).collect()
+}
+
 pub struct TextWidget {
     pub text: String,
+    /// Inline runs ([`TextSpan`]); empty is the whole of `text` in the
+    /// style's colour.
+    pub spans: Vec<TextSpan>,
     pub event_listeners: HashMap<String, Vec<Box<dyn Fn(&Event)>>>,
     pub style: TextStyle,
     pub hover_style: Option<TextStyle>,
@@ -55,6 +76,7 @@ impl TextWidget {
     pub fn new(text: String) -> Self {
         Self {
             text,
+            spans: Vec::new(),
             event_listeners: HashMap::new(),
             style: TextStyle::default(),
             hover_style: None,
@@ -68,6 +90,7 @@ impl TextWidget {
     pub fn with_color(text: String, color: Color) -> Self {
         Self {
             text,
+            spans: Vec::new(),
             event_listeners: HashMap::new(),
             style: TextStyle::default().with_color(color),
             hover_style: None,
@@ -160,9 +183,11 @@ impl Widget for TextWidget {
             // changed — same outcome in the common HUD case (text update
             // with stable style).
             let text_changed = self.text != new_text_widget.text;
+            let spans_changed = self.spans != new_text_widget.spans;
             let shown = self.shown_color();
 
             self.text = new_text_widget.text.clone();
+            self.spans = new_text_widget.spans.clone();
             self.style = new_text_widget.style.clone();
             self.hover_style = new_text_widget.hover_style.clone();
             self.hover_with_parent = new_text_widget.hover_with_parent;
@@ -177,7 +202,7 @@ impl Widget for TextWidget {
                 absorbed: true,
                 needs_boundary_layout: false,
                 needs_layout: text_changed,
-                needs_repaint: text_changed,
+                needs_repaint: text_changed || spans_changed,
                 cancelled_unmount_prefixes: Vec::new(),
                 drained_path_prefixes: Vec::new(),
             }
@@ -398,15 +423,17 @@ impl Widget for TextWidget {
         _image_cache: &mut crate::widget::image::ImageCache,
     ) {
         if let Some(layout) = &self.layout {
-            match &self.color_springs {
+            let sprung;
+            let style = match &self.color_springs {
                 Some(springs) => {
-                    let style = self.effective_style().clone().with_color(springs.current());
-                    ctx.draw_text(&self.text, &style, layout.x, layout.y, layout.width);
+                    sprung = self.effective_style().clone().with_color(springs.current());
+                    &sprung
                 }
-                None => {
-                    let style = self.effective_style();
-                    ctx.draw_text(&self.text, style, layout.x, layout.y, layout.width);
-                }
+                None => self.effective_style(),
+            };
+            match self.spans.is_empty() {
+                true => ctx.draw_text(&self.text, style, layout.x, layout.y, layout.width),
+                false => ctx.draw_spans(&self.spans, style, layout.x, layout.y, layout.width),
             }
         }
     }

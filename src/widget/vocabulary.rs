@@ -93,6 +93,7 @@ pub const TEXT_PROPERTIES: &[&str] = &[
     "hover_style",
     "hover_with_parent",
     "selected",
+    "spans",
     "states",
     "style",
     "text",

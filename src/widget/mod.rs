@@ -2289,6 +2289,19 @@ pub trait RenderContext {
         image_cache: &mut ImageCache,
     );
     fn draw_text(&mut self, text: &str, style: &TextStyle, x: f32, y: f32, width: f32);
+    /// Draw a paragraph of inline runs (`Text`'s `spans`), each in its own
+    /// colour and all in `style`'s geometry. A backend that cannot colour
+    /// runs apart draws the joined text in the style's colour.
+    fn draw_spans(
+        &mut self,
+        spans: &[crate::widget::text_widget::TextSpan],
+        style: &TextStyle,
+        x: f32,
+        y: f32,
+        width: f32,
+    ) {
+        self.draw_text(&crate::widget::text_widget::joined(spans), style, x, y, width);
+    }
     fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: &Color);
 
     /// Push a clip rectangle. All subsequent drawing is clipped to this rect
